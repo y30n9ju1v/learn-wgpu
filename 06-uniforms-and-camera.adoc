@@ -1,0 +1,440 @@
+ifndef::imagesdir[:imagesdir: images]
+ifndef::stem[:stem: latexmath]
+ifndef::xrefstyle[:xrefstyle: short]
+
+[[ch-06-uniforms-and-camera]]
+== 유니폼 버퍼와 3D 카메라
+
+지금까지 우리가 만든 결과물은 모두 2D처럼 보였지만, 사실은 처음부터 계속 3D 공간에서 작업하고 있었습니다! ``Vertex`` 구조체의 ``position`` 필드가 부동소수점 2개가 아니라 3개의 배열인 것도 그 때문입니다. 장면이 입체적으로 보이지 않았던 이유는 우리가 정면에서만 바라보고 있었기 때문입니다. 이제 ``Camera``를 만들어 우리의 시점을 바꿔 보겠습니다.
+
+=== 원근 카메라
+
+이 책은 선형대수학 자체보다는 wgpu 사용법을 익히는 데 초점을 맞추고 있으므로, 복잡한 수학적 세부 사항은 간략히 넘어가겠습니다. 내부 원리가 궁금하다면 온라인에서 풍부한 자료를 찾아보실 수 있습니다. 여기서는 모든 수학 계산을 처리하기 위해 https://docs.rs/cgmath[``cgmath``] 크레이트를 사용하겠습니다. ``Cargo.toml``에 다음 의존성을 추가합니다.
+
+[source,toml]
+----
+[dependencies]
+# other deps...
+cgmath = "0.18"
+----
+
+수학 라이브러리가 준비되었으니 바로 활용해 보겠습니다! ``State`` 구조체 위에 ``Camera`` 구조체를 정의합니다.
+
+[source,rust]
+----
+struct Camera {
+    eye: cgmath::Point3<f32>,
+    target: cgmath::Point3<f32>,
+    up: cgmath::Vector3<f32>,
+    aspect: f32,
+    fovy: f32,
+    znear: f32,
+    zfar: f32,
+}
+
+impl Camera {
+    fn build_view_projection_matrix(&self) -> cgmath::Matrix4<f32> {
+        // 1.
+        let view = cgmath::Matrix4::look_at_rh(self.eye, self.target, self.up);
+        // 2.
+        let proj = cgmath::perspective(cgmath::Deg(self.fovy), self.aspect, self.znear, self.zfar);
+
+        // 3.
+        return OPENGL_TO_WGPU_MATRIX * proj * view;
+    }
+}
+----
+
+``build_view_projection_matrix`` 메서드가 바로 마법이 일어나는 곳입니다.
+
+. ``view`` 행렬은 카메라의 위치와 회전에 맞추어 월드 전체를 이동시킵니다. 본질적으로 카메라의 변환 행렬에 대한 역행렬(inverse)과 같습니다.
+. ``proj`` 행렬은 장면에 원근감(깊이감)을 부여하기 위해 공간을 투영합니다. 이 행렬이 없으면 가까이 있는 물체와 멀리 있는 물체가 똑같은 크기로 보입니다.
+. wgpu의 좌표계는 DirectX와 Metal의 좌표계를 기반으로 합니다. 즉, https://github.com/gfx-rs/gfx/tree/master/src/backend/dx12#normalized-coordinates[정규화 장치 좌표(NDC, Normalized Device Coordinates)]에서 x축과 y축은 -1.0에서 +1.0 범위를 가지며, z축은 0.0에서 +1.0 범위를 가집니다. 반면 ``cgmath`` 크레이트(및 대부분의 게임 수학 크레이트)는 OpenGL 좌표계를 기준으로 설계되어 있습니다. 따라서 OpenGL 좌표계의 장면을 wgpu 좌표계로 스케일링하고 평행이동해 주는 행렬이 필요합니다. 이 행렬을 다음과 같이 정의합니다.
+
+[source,rust]
+----
+#[rustfmt::skip]
+pub const OPENGL_TO_WGPU_MATRIX: cgmath::Matrix4<f32> = cgmath::Matrix4::from_cols(
+    cgmath::Vector4::new(1.0, 0.0, 0.0, 0.0),
+    cgmath::Vector4::new(0.0, 1.0, 0.0, 0.0),
+    cgmath::Vector4::new(0.0, 0.0, 0.5, 0.0),
+    cgmath::Vector4::new(0.0, 0.0, 0.5, 1.0),
+);
+----
+
+[NOTE]
+====
+``OPENGL_TO_WGPU_MATRIX``가 절대적으로 **필수**인 것은 아니지만, 이 행렬이 없으면 (0, 0, 0)을 중심으로 하는 모델이 클리핑 영역에 절반쯤 잘리게 됩니다. 다만 이는 카메라 행렬을 사용하지 않을 때만 발생하는 문제입니다.
+====
+
+이제 ``State`` 구조체에 ``camera`` 필드를 추가합니다.
+
+[source,rust]
+----
+pub struct State {
+    // ...
+    camera: Camera,
+    // ...
+}
+
+async fn new(window: Window) -> Self {
+    // let diffuse_bind_group ...
+
+    let camera = Camera {
+        // 카메라를 위로 1단위, 뒤로 2단위 위치에 배치합니다.
+        // +z 방향은 화면 밖으로 나오는 방향입니다.
+        eye: (0.0, 1.0, 2.0).into(),
+        // 원점을 바라보도록 설정합니다.
+        target: (0.0, 0.0, 0.0).into(),
+        // 어느 방향이 "위쪽"인지 지정합니다.
+        up: cgmath::Vector3::unit_y(),
+        aspect: config.width as f32 / config.height as f32,
+        fovy: 45.0,
+        znear: 0.1,
+        zfar: 100.0,
+    };
+
+    Self {
+        // ...
+        camera,
+        // ...
+    }
+}
+----
+
+이제 뷰-투영 행렬(view-projection matrix)을 만들어 주는 카메라가 준비되었습니다. 다음으로는 이 행렬을 저장할 공간과 셰이더로 전달할 방법이 필요합니다.
+
+=== 유니폼 버퍼
+
+지금까지 우리는 정점 데이터와 인덱스 데이터를 저장하고, 심지어 텍스처를 불러오는 데에도 ``Buffer``를 사용해 왔습니다. 이번에는 **유니폼 버퍼(uniform buffer)**를 만들기 위해 버퍼를 다시 사용하겠습니다. **유니폼(uniform)**은 한 세트의 셰이더가 실행되는 모든 호출(invocation)에서 공통으로 접근할 수 있는 데이터 덩어리입니다. 엄밀히 말하면 5장에서 텍스처와 샘플러를 다룰 때 이미 유니폼을 사용한 셈입니다. 이번에는 뷰-투영 행렬을 저장하기 위해 유니폼을 사용합니다. 먼저 유니폼 데이터를 담을 구조체를 정의하겠습니다.
+
+[source,rust]
+----
+// Rust가 셰이더에 맞는 메모리 레이아웃으로 데이터를 저장하도록 합니다
+#[repr(C)]
+// 버퍼에 저장할 수 있도록 트레이트를 파생합니다
+#[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct CameraUniform {
+    // cgmath 타입은 bytemuck과 직접 사용할 수 없으므로
+    // Matrix4를 4x4 f32 배열로 변환합니다
+    view_proj: [[f32; 4]; 4],
+}
+
+impl CameraUniform {
+    fn new() -> Self {
+        use cgmath::SquareMatrix;
+        Self {
+            view_proj: cgmath::Matrix4::identity().into(),
+        }
+    }
+
+    fn update_view_proj(&mut self, camera: &Camera) {
+        self.view_proj = camera.build_view_projection_matrix().into();
+    }
+}
+----
+
+데이터 구조가 준비되었으니 이제 ``camera_buffer``를 생성합니다.
+
+[source,rust]
+----
+// new() 메서드에서 `camera`를 생성한 직후에 추가합니다
+
+let mut camera_uniform = CameraUniform::new();
+camera_uniform.update_view_proj(&camera);
+
+let camera_buffer = device.create_buffer_init(
+    &wgpu::util::BufferInitDescriptor {
+        label: Some("Camera Buffer"),
+        contents: bytemuck::cast_slice(&[camera_uniform]),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    }
+);
+----
+
+=== 유니폼 버퍼와 바인드 그룹
+
+좋습니다! 이제 유니폼 버퍼가 준비되었는데, 이를 어떻게 사용해야 할까요? 답은 바로 이 버퍼를 위한 **바인드 그룹**을 만드는 것입니다. 먼저 바인드 그룹 레이아웃부터 생성하겠습니다.
+
+[source,rust]
+----
+let camera_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    entries: &[
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }
+    ],
+    label: Some("camera_bind_group_layout"),
+});
+----
+
+여기서 몇 가지 주의할 점이 있습니다.
+
+. 카메라 정보는 정점을 변환하는 정점 셰이더에서만 필요하므로 ``visibility``를 ``ShaderStages::VERTEX``로 설정했습니다.
+. ``has_dynamic_offset``은 버퍼 안에서 데이터의 위치가 동적으로 바뀔 수 있는지를 나타냅니다. 하나의 버퍼에 크기가 서로 다른 여러 데이터 세트를 함께 저장할 때 사용합니다. 이 값을 ``true``로 설정하면 나중에 바인드 그룹을 설정할 때 오프셋을 전달해야 합니다.
+. ``min_binding_size``는 버퍼가 가질 수 있는 최소 크기를 지정합니다. 필수 항목은 아니므로 여기서는 ``None``으로 두었습니다. 더 자세한 내용은 https://docs.rs/wgpu/latest/wgpu/enum.BindingType.html#variant.Buffer.field.min_binding_size[공식 문서]를 참고하세요.
+
+이제 실제 바인드 그룹을 생성할 수 있습니다.
+
+[source,rust]
+----
+let camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    layout: &camera_bind_group_layout,
+    entries: &[
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: camera_buffer.as_entire_binding(),
+        }
+    ],
+    label: Some("camera_bind_group"),
+});
+----
+
+텍스처 때와 마찬가지로, ``camera_bind_group_layout``을 렌더 파이프라인 레이아웃에 등록해야 합니다.
+
+[source,rust]
+----
+let render_pipeline_layout = device.create_pipeline_layout(
+    &wgpu::PipelineLayoutDescriptor {
+        label: Some("Render Pipeline Layout"),
+        bind_group_layouts: &[
+            Some(&texture_bind_group_layout),
+            Some(&camera_bind_group_layout),
+        ],
+        immediate_size: 0,
+    }
+);
+----
+
+이제 ``State`` 구조체에 ``camera_uniform``, ``camera_buffer``, ``camera_bind_group``을 추가합니다.
+
+[source,rust]
+----
+pub struct State {
+    // ...
+    camera: Camera,
+    camera_uniform: CameraUniform,
+    camera_buffer: wgpu::Buffer,
+    camera_bind_group: wgpu::BindGroup,
+}
+
+async fn new(window: Window) -> Self {
+    // ...
+    Self {
+        // ...
+        camera,
+        camera_uniform,
+        camera_buffer,
+        camera_bind_group,
+    }
+}
+----
+
+셰이더를 수정하기 전에 마지막으로 해야 할 일은 ``render()`` 메서드에서 이 바인드 그룹을 설정하는 것입니다.
+
+[source,rust]
+----
+render_pass.set_pipeline(&self.render_pipeline);
+render_pass.set_bind_group(0, &self.diffuse_bind_group, &[]);
+// NEW!
+render_pass.set_bind_group(1, &self.camera_bind_group, &[]);
+render_pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+render_pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint16);
+
+render_pass.draw_indexed(0..self.num_indices, 0, 0..1);
+----
+
+=== 정점 셰이더에서 유니폼 사용하기
+
+정점 셰이더에 다음 내용을 반영하여 수정합니다.
+
+[source,wgsl]
+----
+// Vertex shader
+struct CameraUniform {
+    view_proj: mat4x4<f32>,
+};
+@group(1) @binding(0) // 1.
+var<uniform> camera: CameraUniform;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) tex_coords: vec2<f32>,
+}
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) tex_coords: vec2<f32>,
+}
+
+@vertex
+fn vs_main(
+    model: VertexInput,
+) -> VertexOutput {
+    var out: VertexOutput;
+    out.tex_coords = model.tex_coords;
+    out.clip_position = camera.view_proj * vec4<f32>(model.position, 1.0); // 2.
+    return out;
+}
+----
+
+. 새로운 바인드 그룹을 추가했으므로 셰이더에서 어느 그룹을 사용할지 명시해야 합니다. 그룹 번호는 ``render_pipeline_layout``에 등록한 순서에 따라 결정됩니다. ``texture_bind_group_layout``이 첫 번째이므로 ``@group(0)``이고, ``camera_bind_group_layout``이 두 번째이므로 ``@group(1)``이 됩니다.
+. 행렬 곱셈에서는 순서가 매우 중요합니다. 벡터가 오른쪽에 오고, 변환 행렬들이 적용 순서에 따라 왼쪽에 배치됩니다.
+
+=== 카메라 컨트롤러 추가하기
+
+지금 코드를 실행해 보면 다음과 같은 화면이 나타납니다.
+
+[[fig-06-static-tree]]
+.원근 카메라가 적용된 장면
+image::t06-static-tree.png[원근 카메라를 적용한 오각형 나무]
+
+도형이 이전보다 덜 늘어나 보이지만 여전히 고정되어 있습니다. 코드에서 카메라 위치를 바꿔 가며 실험해 볼 수도 있겠지만, 대부분의 게임 카메라는 사용자가 직접 움직일 수 있습니다. 이 책은 사용자 입력 처리보다는 wgpu 사용법에 집중하므로, ``CameraController`` 코드는 바로 아래에 전체를 제시하겠습니다.
+
+[source,rust]
+----
+struct CameraController {
+    speed: f32,
+    is_forward_pressed: bool,
+    is_backward_pressed: bool,
+    is_left_pressed: bool,
+    is_right_pressed: bool,
+}
+
+impl CameraController {
+    fn new(speed: f32) -> Self {
+        Self {
+            speed,
+            is_forward_pressed: false,
+            is_backward_pressed: false,
+            is_left_pressed: false,
+            is_right_pressed: false,
+        }
+    }
+
+    fn handle_key(&mut self, code: KeyCode, is_pressed: bool) -> bool {
+        match code {
+            KeyCode::KeyW | KeyCode::ArrowUp => {
+                self.is_forward_pressed = is_pressed;
+                true
+            }
+            KeyCode::KeyA | KeyCode::ArrowLeft => {
+                self.is_left_pressed = is_pressed;
+                true
+            }
+            KeyCode::KeyS | KeyCode::ArrowDown => {
+                self.is_backward_pressed = is_pressed;
+                true
+            }
+            KeyCode::KeyD | KeyCode::ArrowRight => {
+                self.is_right_pressed = is_pressed;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn update_camera(&self, camera: &mut Camera) {
+        use cgmath::InnerSpace;
+        let forward = camera.target - camera.eye;
+        let forward_norm = forward.normalize();
+        let forward_mag = forward.magnitude();
+
+        // 카메라가 장면의 중심에 너무 가까워졌을 때
+        // 화면이 깨지는 현상을 방지합니다.
+        if self.is_forward_pressed && forward_mag > self.speed {
+            camera.eye += forward_norm * self.speed;
+        }
+        if self.is_backward_pressed {
+            camera.eye -= forward_norm * self.speed;
+        }
+
+        let right = forward_norm.cross(camera.up);
+
+        // 앞/뒤 이동 키가 눌렸을 수 있으므로 반지름을 다시 계산합니다.
+        let forward = camera.target - camera.eye;
+        let forward_mag = forward.magnitude();
+
+        if self.is_right_pressed {
+            // target과 eye 사이의 거리가 변하지 않도록 다시 스케일링합니다.
+            // 따라서 eye는 target과 eye가 이루는 원 위를 계속 유지합니다.
+            camera.eye = camera.target - (forward + right * self.speed).normalize() * forward_mag;
+        }
+        if self.is_left_pressed {
+            camera.eye = camera.target - (forward - right * self.speed).normalize() * forward_mag;
+        }
+    }
+}
+----
+
+이 코드는 완벽하지는 않아서, 회전할 때 카메라가 아주 조금씩 뒤로 물러나는 경향이 있습니다. 하지만 지금 목적에는 충분하며, 원하신다면 직접 개선해 보셔도 좋습니다!
+
+이제 이 컨트롤러가 실제로 동작하도록 기존 코드에 연결해야 합니다. ``State``에 컨트롤러를 추가하고 ``new()``에서 생성합니다.
+
+[source,rust]
+----
+pub struct State {
+    // ...
+    camera: Camera,
+    // NEW!
+    camera_controller: CameraController,
+    // ...
+}
+// ...
+impl State {
+    async fn new(window: Arc<Window>) -> anyhow::Result<State> {
+        // ...
+        let camera_controller = CameraController::new(0.2);
+        // ...
+
+        Self {
+            // ...
+            camera_controller,
+            // ...
+        }
+    }
+}
+----
+
+``handle_key`` 함수에서 ``camera_controller``의 입력 상태를 업데이트합니다.
+
+[source,rust]
+----
+    fn handle_key(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, is_pressed: bool) {
+        if code == KeyCode::Escape && is_pressed {
+            event_loop.exit();
+        } else {
+            self.camera_controller.handle_key(code, is_pressed);
+        }
+    }
+----
+
+아직까지는 카메라 컨트롤러가 실제로 화면을 바꾸지 못합니다. 유니폼 버퍼의 값을 매 프레임 업데이트해 주어야 하기 때문입니다. 버퍼를 업데이트하는 대표적인 방법은 세 가지가 있습니다.
+
+. 별도의 버퍼를 만들어 그 내용을 ``camera_buffer``로 복사합니다. 이때 새로 만드는 버퍼를 **스테이징 버퍼(staging buffer)**라고 합니다. 이 방식은 주 버퍼(여기서는 ``camera_buffer``)의 내용을 GPU 전용으로 유지할 수 있기 때문에 실무에서 가장 널리 쓰입니다. CPU가 직접 접근할 수 없는 버퍼에 대해서는 GPU가 다양한 속도 최적화를 수행할 수 있기 때문입니다.
+. 버퍼 자체에서 ``map_read_async`` 또는 ``map_write_async`` 같은 매핑 메서드를 호출합니다. 이 방법을 사용하면 버퍼 내용에 직접 접근할 수 있지만, 메서드의 비동기(``async``) 특성을 처리해야 하며 버퍼에 ``BufferUsages::MAP_READ`` 또는 ``BufferUsages::MAP_WRITE`` 플래그를 지정해야 합니다.
+. ``queue``의 ``write_buffer`` 메서드를 사용합니다.
+
+여기서는 세 번째 방법을 사용하겠습니다.
+
+[source,rust]
+----
+fn update(&mut self) {
+    self.camera_controller.update_camera(&mut self.camera);
+    self.camera_uniform.update_view_proj(&self.camera);
+    self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::cast_slice(&[self.camera_uniform]));
+}
+----
+
+이제 필요한 작업이 모두 끝났습니다. 코드를 실행하면 나무 텍스처가 입혀진 오각형이 나타나며, WASD 키나 방향키를 사용하여 주위를 회전하고 확대/축소할 수 있습니다.
+
+=== 도전 과제
+
+카메라와는 독립적으로 모델 자체가 스스로 회전하도록 만들어 보세요. __힌트: 이를 위해 행렬이 하나 더 필요합니다.__

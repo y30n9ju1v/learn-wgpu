@@ -1,0 +1,630 @@
+ifndef::imagesdir[:imagesdir: images]
+ifndef::stem[:stem: latexmath]
+ifndef::xrefstyle[:xrefstyle: short]
+
+[[ch-11-normal-mapping]]
+== 노멀 매핑
+
+조명만 적용해도 장면이 꽤 그럴듯해졌습니다. 하지만 여전히 모델 표면이 지나치게 매끄럽게 보입니다. 아주 단순한 형태의 모델을 사용하고 있으니 당연한 결과입니다. 원래 매끄러운 재질의 텍스처라면 문제가 없겠지만, 지금 사용하는 벽돌 텍스처는 좀 더 거친 질감이 느껴져야 합니다. 기하 구조(폴리곤)를 더 추가해서 해결할 수도 있겠지만, 그렇게 하면 장면의 렌더링 성능이 떨어지고 어디에 새 폴리곤을 추가해야 할지도 판단하기 어렵습니다. 바로 이럴 때 **노멀 매핑**(normal mapping)이 활약합니다.
+
+인스턴싱 장에서 인스턴스 데이터를 텍스처에 저장하는 방법을 살펴보았던 것을 기억하시나요? 노멀 맵(normal map)은 바로 그 방식을 법선(normal) 데이터에 적용한 것입니다. 이제 조명 계산을 수행할 때 정점 법선뿐만 아니라 노멀 맵에 담긴 법선 정보도 함께 활용하겠습니다.
+
+예제에 사용하는 벽돌 텍스처에는 짝을 이루는 노멀 맵이 포함되어 있습니다. 한번 살펴보겠습니다.
+
+[[fig-t11-cube-normal]]
+.벽돌 텍스처의 노멀 맵
+image::t11-cube-normal.png[벽돌 텍스처의 노멀 맵]
+
+텍스처의 R, G, B 채널은 각각 법선 벡터의 X, Y, Z 성분에 대응합니다. 모든 Z 값이 양수이기 때문에 노멀 맵은 전체적으로 푸른빛을 띱니다.
+
+먼저 ``model.rs``의 ``Material`` 구조체에 ``normal_texture`` 필드를 추가하겠습니다.
+
+[source,rust]
+----
+pub struct Material {
+    pub name: String,
+    pub diffuse_texture: texture::Texture,
+    pub normal_texture: texture::Texture, // 변경됨!
+    pub bind_group: wgpu::BindGroup,
+}
+----
+
+노멀 맵을 바인딩할 수 있도록 ``texture_bind_group_layout``도 함께 수정해야 합니다.
+
+[source,rust]
+----
+let texture_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    entries: &[
+        // ...
+        // 노멀 맵
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                multisampled: false,
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+    ],
+    label: Some("texture_bind_group_layout"),
+});
+----
+
+이제 노멀 맵을 불러와야 합니다. ``resources.rs``의 ``load_model()`` 함수 안에서 머티리얼을 생성하는 반복문을 다음과 같이 수정합니다.
+
+[source,rust]
+----
+// resources.rs
+let mut materials = Vec::new();
+for m in obj_materials? {
+    let diffuse_texture = load_texture(&m.diffuse_texture, device, queue).await?;
+    // 새로 추가!
+    let normal_texture = load_texture(&m.normal_texture, device, queue).await?;
+
+    materials.push(model::Material::new(
+        device,
+        &m.name,
+        diffuse_texture,
+        normal_texture, // 새로 추가!
+        layout,
+    ));
+}
+----
+
+위 코드에서는 이전에 없던 ``Material::new()`` 함수를 호출하고 있습니다. 해당 함수의 구현은 다음과 같습니다.
+
+[source,rust]
+----
+impl Material {
+    pub fn new(
+        device: &wgpu::Device,
+        name: &str,
+        diffuse_texture: texture::Texture,
+        normal_texture: texture::Texture, // 새로 추가!
+        layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&diffuse_texture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&diffuse_texture.sampler),
+                },
+                // 새로 추가!
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&normal_texture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&normal_texture.sampler),
+                },
+            ],
+            label: Some(name),
+        });
+
+        Self {
+            name: String::from(name),
+            diffuse_texture,
+            normal_texture, // 새로 추가!
+            bind_group,
+        }
+    }
+}
+----
+
+이제 프래그먼트 셰이더에서 노멀 텍스처를 사용할 수 있습니다.
+
+[source,wgsl]
+----
+// 프래그먼트 셰이더
+
+@group(0) @binding(0)
+var t_diffuse: texture_2d<f32>;
+@group(0)@binding(1)
+var s_diffuse: sampler;
+@group(0)@binding(2)
+var t_normal: texture_2d<f32>;
+@group(0) @binding(3)
+var s_normal: sampler;
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let object_color: vec4<f32> = textureSample(t_diffuse, s_diffuse, in.tex_coords);
+    let object_normal: vec4<f32> = textureSample(t_normal, s_normal, in.tex_coords);
+
+    // 주변광은 많이 필요하지 않으므로 0.1 정도면 충분합니다
+    let ambient_strength = 0.1;
+    let ambient_color = light.color * ambient_strength;
+
+    // 조명 계산용 벡터 생성
+    let tangent_normal = object_normal.xyz * 2.0 - 1.0;
+    let light_dir = normalize(light.position - in.world_position);
+    let view_dir = normalize(camera.view_pos.xyz - in.world_position);
+    let half_dir = normalize(view_dir + light_dir);
+
+    let diffuse_strength = max(dot(tangent_normal, light_dir), 0.0);
+    let diffuse_color = light.color * diffuse_strength;
+
+    let specular_strength = pow(max(dot(tangent_normal, half_dir), 0.0), 32.0);
+    let specular_color = specular_strength * light.color;
+
+    let result = (ambient_color + diffuse_color + specular_color) * object_color.xyz;
+
+    return vec4<f32>(result, object_color.a);
+}
+----
+
+지금 코드를 실행해 보면 어딘가 이상하게 보일 것입니다. 이전 장의 결과와 비교해 보겠습니다.
+
+[[fig-t11-normal-mapping-wrong]]
+.좌표 공간 변환 없이 노멀 맵을 적용한 잘못된 결과
+image::t11-normal_mapping_wrong.png[잘못된 노멀 매핑 결과]
+
+[[fig-t11-ambient-diffuse-specular]]
+.이전 장의 기본 조명 적용 결과
+image::t11-ambient_diffuse_specular_lighting.png[이전 장의 조명 결과]
+
+밝게 비춰져야 할 부분이 어둡고, 어두워야 할 부분이 오히려 밝게 나타납니다.
+
+=== 탄젠트 공간에서 월드 공간으로
+
+이전 조명 장에서 법선 행렬을 다룰 때, 우리가 조명 계산을 "월드 공간(world space)"에서 수행하고 있다고 간단히 언급했습니다. 이는 장면 전체가 __월드__의 좌표계를 기준으로 방향이 잡혀 있다는 뜻입니다. 그런데 노멀 텍스처에서 꺼낸 법선 데이터는 모두 대략 양의 Z 방향을 가리키고 있습니다. 따라서 조명 계산 입장에서는 모델의 모든 표면이 거의 같은 방향을 바라보고 있다고 착각하게 됩니다. 노멀 맵의 법선이 정의된 이 공간을 **탄젠트 공간**(tangent space, 접선 공간)이라고 부릅니다.
+
+조명 장에서 정점 법선을 사용해 표면의 방향을 나타냈던 것을 떠올려 보겠습니다. 바로 이 정점 법선을 이용하면 노멀을 ``탄젠트 공간``에서 ``월드 공간``으로 변환할 수 있습니다. 이를 위해서는 선형대수학의 개념을 조금 빌려와야 합니다.
+
+서로 수직(정규 직교, orthonormal)인 세 벡터를 사용하면 하나의 좌표계를 나타내는 행렬을 만들 수 있습니다. 즉, 좌표계의 X축, Y축, Z축을 직접 정의하는 것입니다.
+
+[source,wgsl]
+----
+let coordinate_system = mat3x3<f32>(
+    vec3(1, 0, 0), // x축 (오른쪽)
+    vec3(0, 1, 0), // y축 (위쪽)
+    vec3(0, 0, 1)  // z축 (앞쪽)
+);
+----
+
+이제 정점 법선을 기준으로 하는 좌표 공간을 표현하는 행렬을 만들고, 이를 사용해 노멀 맵 데이터를 월드 공간으로 변환하겠습니다.
+
+=== 탄젠트와 바이탄젠트
+
+필요한 세 벡터 중 하나인 법선(normal)은 이미 가지고 있습니다. 나머지 두 벡터는 무엇일까요? 바로 **탄젠트**(tangent, 접선) 벡터와 **바이탄젠트**(bitangent, 종접선) 벡터입니다. 탄젠트는 표면에 평행한(즉, 표면과 교차하지 않는) 벡터를 의미하며, 항상 법선 벡터와 수직입니다. 바이탄젠트는 이 탄젠트 벡터 및 법선 벡터와 모두 수직인 또 다른 접선 벡터입니다. 이 세 벡터인 탄젠트, 바이탄젠트, 법선이 각각 탄젠트 공간의 X축, Y축, Z축을 구성합니다.
+
+일부 모델 포맷은 정점 데이터에 탄젠트와 바이탄젠트(종종 바이노멀, binormal이라고도 부릅니다)를 미리 포함하지만, OBJ 포맷에는 들어 있지 않습니다. 따라서 직접 계산해야 합니다. 다행히 기존 정점 데이터만으로도 탄젠트와 바이탄젠트를 유도할 수 있습니다. 아래 그림을 살펴보겠습니다.
+
+[[fig-t11-tangent-space]]
+.삼각형의 변과 UV 좌표를 이용한 탄젠트 및 바이탄젠트 계산
+image::t11-tangent_space.png[탄젠트 공간 다이어그램]
+
+핵심은 삼각형의 변과 UV 좌표를 이용해 탄젠트와 바이탄젠트를 구하는 것입니다. 먼저 ``model.rs``의 ``ModelVertex`` 구조체를 수정하겠습니다.
+
+[source,rust]
+----
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ModelVertex {
+    pub position: [f32; 3],
+    pub tex_coords: [f32; 2],
+    pub normal: [f32; 3],
+    // 새로 추가!
+    pub tangent: [f32; 3],
+    pub bitangent: [f32; 3],
+}
+----
+
+``VertexBufferLayout``도 이에 맞춰 갱신해야 합니다.
+
+[source,rust]
+----
+impl Vertex for ModelVertex {
+    fn desc() -> wgpu::VertexBufferLayout<'static> {
+        use std::mem;
+        wgpu::VertexBufferLayout {
+            array_stride: mem::size_of::<ModelVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                // ...
+
+                // 탄젠트와 바이탄젠트
+                wgpu::VertexAttribute {
+                    offset: mem::size_of::<[f32; 8]>() as wgpu::BufferAddress,
+                    shader_location: 3,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: mem::size_of::<[f32; 11]>() as wgpu::BufferAddress,
+                    shader_location: 4,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+            ],
+        }
+    }
+}
+----
+
+이제 탄젠트와 바이탄젠트 벡터를 계산할 수 있습니다. ``resources.rs``의 ``load_model()`` 함수에서 메시를 생성하는 부분을 다음 코드로 수정합니다.
+
+[source,rust]
+----
+let meshes = models
+    .into_iter()
+    .map(|m| {
+        let coords = m
+            .mesh
+            .positions
+            .chunks_exact(3)
+            .zip(m.mesh.normals.chunks_exact(3))
+            .zip(m.mesh.texcoords.chunks_exact(2));
+        let mut vertices = coords
+            .map(|((position, normals), texcoords)| model::ModelVertex {
+                position: [position[0], position[1], position[2]],
+                tex_coords: [texcoords[0], 1.0 - texcoords[1]],
+                normal: [normals[0], normals[1], normals[2]],
+                // 아래에서 계산할 예정입니다
+                tangent: [0.0; 3],
+                bitangent: [0.0; 3],
+            })
+            .collect::<Vec<_>>();
+
+        let indices = &m.mesh.indices;
+        let mut triangles_included = vec![0; vertices.len()];
+
+        // 탄젠트와 바이탄젠트를 계산합니다. 삼각형 단위로 계산하므로
+        // 인덱스를 3개씩 묶어 순회합니다.
+        for c in indices.chunks_exact(3) {
+            let verts = c.iter().map(|i| vertices[*i as usize]);
+
+            let positions: Vec<cgmath::Vector3<_>> =
+                verts.clone().map(|v| v.position.into()).collect::<Vec<_>>();
+            let uvs: Vec<cgmath::Vector2<_>> =
+                verts.clone().map(|v| v.tex_coords.into()).collect();
+
+            // 삼각형의 두 변 계산
+            let delta_pos1 = positions[1] - positions[0];
+            let delta_pos2 = positions[2] - positions[0];
+            // 탄젠트와 바이탄젠트를 계산할 방향을 얻기 위한 UV 차이 계산
+            let delta_uv1 = uvs[1] - uvs[0];
+            let delta_uv2 = uvs[2] - uvs[0];
+
+            // 다음 연립방정식을 풀면 탄젠트(T)와 바이탄젠트(B)를 구할 수 있습니다.
+            //     delta_pos1 = delta_uv1.x * T + delta_uv1.y * B
+            //     delta_pos2 = delta_uv2.x * T + delta_uv2.y * B
+            let r = 1.0 / (delta_uv1.x * delta_uv2.y - delta_uv1.y * delta_uv2.x);
+            let tangent = (delta_pos1 * delta_uv2.y - delta_pos2 * delta_uv1.y) * r;
+            // wgpu 텍스처 좌표계에서 오른손 좌표계 노멀 맵이 올바르게
+            // 동작하도록 바이탄젠트의 부호를 뒤집습니다.
+            let bitangent = (delta_pos2 * delta_uv1.x - delta_pos1 * delta_uv2.x) * -r;
+
+            for i in 0..3 {
+                // 삼각형의 각 정점에 동일한 탄젠트/바이탄젠트를 누적합니다
+                vertices[c[i] as usize].tangent =
+                    (tangent + cgmath::Vector3::from(vertices[c[i] as usize].tangent)).into();
+                vertices[c[1] as usize].bitangent = (bitangent
+                    + cgmath::Vector3::from(vertices[c[1] as usize].bitangent))
+                .into();
+
+                // 나중에 탄젠트/바이탄젠트를 평균 내기 위해 횟수를 기록합니다
+                triangles_included[c[i] as usize] += 1;
+            }
+        }
+
+        // 탄젠트와 바이탄젠트 평균 계산
+        for (i, n) in triangles_included.into_iter().enumerate() {
+            let denom = 1.0 / n as f32;
+            let mut v = &mut vertices[i];
+            v.tangent = (cgmath::Vector3::from(v.tangent) * denom).into();
+            v.bitangent = (cgmath::Vector3::from(v.bitangent) * denom).into();
+        }
+
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{:?} Vertex Buffer", file_name)),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some(&format!("{:?} Index Buffer", file_name)),
+            contents: bytemuck::cast_slice(&m.mesh.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+
+        model::Mesh {
+            name: file_name.to_string(),
+            vertex_buffer,
+            index_buffer,
+            num_elements: m.mesh.indices.len() as u32,
+            material: m.mesh.material_id.unwrap_or(0),
+        }
+    })
+    .collect::<Vec<_>>();
+----
+
+=== 월드 공간에서 탄젠트 공간으로
+
+노멀 맵이 기본적으로 탄젠트 공간에 정의되어 있으므로, 조명 계산에 사용하는 다른 모든 변수도 탄젠트 공간으로 변환해 주면 됩니다. 이를 위해 정점 셰이더에서 탄젠트 행렬(tangent matrix)을 구성하겠습니다. 먼저 ``VertexInput``에 앞서 계산한 탄젠트와 바이탄젠트 속성을 추가합니다.
+
+[source,wgsl]
+----
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) tex_coords: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) tangent: vec3<f32>,
+    @location(4) bitangent: vec3<f32>,
+};
+----
+
+다음으로 ``tangent_matrix``를 구성한 뒤, 정점 위치, 광원 위치, 카메라(시점) 위치를 탄젠트 공간으로 변환합니다.
+
+[source,wgsl]
+----
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) tex_coords: vec2<f32>,
+    // 변경됨!
+    @location(1) tangent_position: vec3<f32>,
+    @location(2) tangent_light_position: vec3<f32>,
+    @location(3) tangent_view_position: vec3<f32>,
+};
+
+@vertex
+fn vs_main(
+    model: VertexInput,
+    instance: InstanceInput,
+) -> VertexOutput {
+    // ...
+    let normal_matrix = mat3x3<f32>(
+        instance.normal_matrix_0,
+        instance.normal_matrix_1,
+        instance.normal_matrix_2,
+    );
+
+    // 탄젠트 행렬 구성
+    let world_normal = normalize(normal_matrix * model.normal);
+    let world_tangent = normalize(normal_matrix * model.tangent);
+    let world_bitangent = normalize(normal_matrix * model.bitangent);
+    let tangent_matrix = transpose(mat3x3<f32>(
+        world_tangent,
+        world_bitangent,
+        world_normal,
+    ));
+
+    let world_position = model_matrix * vec4<f32>(model.position, 1.0);
+
+    var out: VertexOutput;
+    out.clip_position = camera.view_proj * world_position;
+    out.tex_coords = model.tex_coords;
+    out.tangent_position = tangent_matrix * world_position.xyz;
+    out.tangent_view_position = tangent_matrix * camera.view_pos.xyz;
+    out.tangent_light_position = tangent_matrix * light.position;
+    return out;
+}
+----
+
+마지막으로 프래그먼트 셰이더에서 이렇게 변환된 탄젠트 공간의 값들을 사용해 조명을 계산하도록 수정합니다.
+
+[source,wgsl]
+----
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    // 텍스처 샘플링...
+
+    // 조명 계산용 벡터 생성
+    let tangent_normal = object_normal.xyz * 2.0 - 1.0;
+    let light_dir = normalize(in.tangent_light_position - in.tangent_position);
+    let view_dir = normalize(in.tangent_view_position - in.tangent_position);
+
+    // 조명 계산 수행...
+}
+----
+
+이제 실행해 보면 다음과 같은 결과를 얻을 수 있습니다.
+
+[[fig-t11-normal-mapping-correct]]
+.탄젠트 공간 변환을 적용한 노멀 매핑 결과
+image::t11-normal_mapping_correct.png[올바르게 적용된 노멀 매핑 결과]
+
+=== sRGB와 노멀 텍스처
+
+지금까지 우리는 모든 텍스처에 ``Rgba8UnormSrgb`` 포맷을 사용해 왔습니다. sRGB는 비선형(non-linear) 색 공간입니다. 사람의 색 지각 역시 비선형적이며 sRGB는 이러한 인간 시각의 특성에 맞춰 설계되었기 때문에 모니터에 표시할 색상에는 이상적입니다.
+
+하지만 수학적 연산을 수행해야 하는 데이터에 sRGB는 적절하지 않은 색 공간입니다. 이런 데이터는 감마 보정이 적용되지 않은 선형(linear) 색 공간에 있어야 합니다. GPU는 이름에 ``Srgb``가 포함된 텍스처를 샘플링할 때, 수학 연산을 할 수 있도록 비선형 감마 보정된 sRGB 데이터를 선형 색 공간으로 먼저 변환합니다(반대로 sRGB 텍스처에 값을 쓸 때는 반대 방향의 변환을 수행합니다).
+
+노멀 맵은 이미 선형 형식으로 저장되어 있습니다. 따라서 노멀 맵을 읽어 들일 때 불필요하고 잘못된 변환이 일어나지 않도록 선형 텍스처 포맷을 지정해야 합니다.
+
+텍스처를 생성할 때 ``Rgba8Unorm`` 포맷을 지정할 수 있도록 ``Texture`` 구조체의 메서드에 ``is_normal_map`` 매개변수를 추가하겠습니다.
+
+[source,rust]
+----
+pub fn from_image(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    img: &image::DynamicImage,
+    label: Option<&str>,
+    is_normal_map: bool, // 새로 추가!
+) -> Result<Self> {
+    // ...
+    // 새로 추가!
+    let format = if is_normal_map {
+        wgpu::TextureFormat::Rgba8Unorm
+    } else {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label,
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        // 변경됨!
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+
+    // ...
+
+    Ok(Self {
+        texture,
+        view,
+        sampler,
+    })
+}
+----
+
+이 변경 사항을 ``from_image``를 호출하는 다른 메서드에도 반영해야 합니다.
+
+[source,rust]
+----
+pub fn from_bytes(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    bytes: &[u8],
+    label: &str,
+    is_normal_map: bool, // 새로 추가!
+) -> Result<Self> {
+    let img = image::load_from_memory(bytes)?;
+    Self::from_image(device, queue, &img, Some(label), is_normal_map) // 변경됨!
+}
+----
+
+``resources.rs``도 함께 수정합니다.
+
+[source,rust]
+----
+pub async fn load_texture(
+    file_name: &str,
+    is_normal_map: bool,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> anyhow::Result<texture::Texture> {
+    let data = load_binary(file_name).await?;
+    texture::Texture::from_bytes(device, queue, &data, file_name, is_normal_map)
+}
+
+pub async fn load_model(
+    file_name: &str,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+) -> anyhow::Result<model::Model> {
+    // ...
+
+    let mut materials = Vec::new();
+    for m in obj_materials? {
+        let diffuse_texture = load_texture(&m.diffuse_texture, false, device, queue).await?; // 변경됨!
+        let normal_texture = load_texture(&m.normal_texture, true, device, queue).await?; // 변경됨!
+
+        materials.push(model::Material::new(
+            device,
+            &m.name,
+            diffuse_texture,
+            normal_texture,
+            layout,
+        ));
+    }
+}
+----
+
+수정 후 실행하면 다음과 같이 훨씬 정확하고 입체적인 벽돌 질감을 확인할 수 있습니다.
+
+[[fig-t11-no-srgb]]
+.선형 포맷(Rgba8Unorm)을 적용한 노멀 매핑 결과
+image::t11-no_srgb.png[선형 포맷이 적용된 노멀 매핑 결과]
+
+=== 보너스: 다른 머티리얼로 렌더링하기
+
+다른 머티리얼도 시험해 볼 수 있도록 ``DrawModel`` 트레이트에 ``draw_model_instanced_with_material()`` 메서드를 추가해 보겠습니다.
+
+[source,rust]
+----
+pub trait DrawModel<'a> {
+    // ...
+    fn draw_model_instanced_with_material(
+        &mut self,
+        model: &'a Model,
+        material: &'a Material,
+        instances: Range<u32>,
+        camera_bind_group: &'a wgpu::BindGroup,
+        light_bind_group: &'a wgpu::BindGroup,
+    );
+}
+
+impl<'a, 'b> DrawModel<'b> for wgpu::RenderPass<'a>
+where
+    'b: 'a,
+{
+    // ...
+    fn draw_model_instanced_with_material(
+        &mut self,
+        model: &'b Model,
+        material: &'b Material,
+        instances: Range<u32>,
+        camera_bind_group: &'b wgpu::BindGroup,
+        light_bind_group: &'b wgpu::BindGroup,
+    ) {
+        for mesh in &model.meshes {
+            self.draw_mesh_instanced(mesh, material, instances.clone(), camera_bind_group, light_bind_group);
+        }
+    }
+}
+----
+
+조약돌(cobblestone) 디퓨즈 텍스처와 짝이 되는 노멀 맵을 사용해 ``debug_material``을 하나 만들어 보겠습니다.
+
+[source,rust]
+----
+// lib.rs
+impl State {
+    async fn new(window: &Window) -> Result<Self> {
+        // ...
+        let debug_material = {
+            let diffuse_bytes = include_bytes!("../res/cobble-diffuse.png");
+            let normal_bytes = include_bytes!("../res/cobble-normal.png");
+
+            let diffuse_texture = texture::Texture::from_bytes(&device, &queue, diffuse_bytes, "res/alt-diffuse.png", false).unwrap();
+            let normal_texture = texture::Texture::from_bytes(&device, &queue, normal_bytes, "res/alt-normal.png", true).unwrap();
+
+            model::Material::new(&device, "alt-material", diffuse_texture, normal_texture, &texture_bind_group_layout)
+        };
+        Self {
+            // ...
+            #[allow(dead_code)]
+            debug_material,
+        }
+    }
+}
+----
+
+그런 다음 방금 만든 ``draw_model_instanced_with_material()`` 메서드를 호출해 ``debug_material``로 모델을 렌더링합니다.
+
+[source,rust]
+----
+render_pass.set_pipeline(&self.render_pipeline);
+render_pass.draw_model_instanced_with_material(
+    &self.obj_model,
+    &self.debug_material,
+    0..self.instances.len() as u32,
+    &self.camera_bind_group,
+    &self.light_bind_group,
+);
+----
+
+실행해 보면 다음과 같이 조약돌 질감이 입혀진 장면을 볼 수 있습니다.
+
+[[fig-t11-debug-material]]
+.조약돌 머티리얼과 노멀 맵을 적용한 렌더링 결과
+image::t11-debug_material.png[조약돌 디버그 머티리얼 적용 결과]
+
+예제에서 사용한 텍스처 파일들은 Learn wgpu 공식 GitHub 저장소에서 확인할 수 있습니다.

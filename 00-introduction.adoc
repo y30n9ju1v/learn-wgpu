@@ -1,0 +1,85 @@
+ifndef::imagesdir[:imagesdir: images]
+ifndef::stem[:stem: latexmath]
+ifndef::xrefstyle[:xrefstyle: short]
+
+[[ch-00-introduction]]
+[preface]
+== 들어가며
+
+[NOTE]
+====
+이 책은 Ben Hansen(sotrh)의 오픈소스 튜토리얼 __Learn wgpu__footnote:[https://github.com/sotrh/learn-wgpu]를 한국어로 번역한 판본입니다. 원저작물은 MIT 라이선스(Copyright (c) Ben Hansen)로 배포됩니다.
+====
+
+=== wgpu란 무엇인가?
+
+https://github.com/gfx-rs/wgpu[wgpu]는 https://gpuweb.github.io/gpuweb/[WebGPU API 명세]의 Rust 구현체입니다. WebGPU는 GPU for the Web Community Group에서 발표한 명세로, 웹 코드가 안전하고 신뢰할 수 있는 방식으로 GPU 기능에 접근할 수 있도록 설계되었습니다. 이를 위해 Vulkan API와 유사한 인터페이스를 제공하며, 내부적으로 호스트 하드웨어가 사용하는 네이티브 그래픽스 API(DirectX, Metal, Vulkan 등)로 변환하여 실행합니다.
+
+wgpu는 여전히 활발히 개발 중이므로, 이 문서의 일부 내용은 향후 변경될 수 있습니다.
+
+=== 왜 Rust인가?
+
+사실 wgpu는 C/C++이나 C 인터페이스를 지원하는 다른 언어에서도 사용할 수 있도록 C 바인딩을 제공합니다. 그럼에도 불구하고 wgpu 자체가 Rust로 작성되었기 때문에 별도의 복잡한 절차 없이 바로 활용할 수 있는 편리한 Rust 바인딩을 갖추고 있습니다. 무엇보다 저자 역시 Rust로 코드를 작성하는 과정을 즐기고 있습니다.
+
+이 튜토리얼에서는 Rust 문법을 자세히 설명하지 않으므로, 시작하기 전에 Rust에 어느 정도 익숙해져 있어야 합니다. 아직 Rust가 편하지 않다면 https://www.rust-lang.org/learn[Rust 공식 학습 자료]를 먼저 살펴보시기 바랍니다. 또한 https://doc.rust-lang.org/cargo/[Cargo]의 기본 사용법도 알고 있어야 합니다.
+
+저자 역시 이 프로젝트를 통해 wgpu를 배우고 있는 입장이므로, 중요한 세부 사항을 놓치거나 설명이 매끄럽지 못한 부분이 있을 수 있습니다. 건설적인 피드백은 언제든 환영합니다.
+
+=== 기여와 후원
+
+* 오타, 잘못된 정보, 기타 불일치 등 이 튜토리얼의 문제를 수정하는 풀 리퀘스트는 https://github.com/sotrh/learn-wgpu[GitHub 저장소]에서 받고 있습니다.
+* wgpu API가 빠르게 변하고 있기 때문에 쇼케이스 데모에 대한 신규 풀 리퀘스트는 받지 않고 있습니다.
+* 원저자를 직접 후원하고 싶다면 https://www.patreon.com/sotrh[Patreon]을 방문해 보세요.
+
+=== 번역본
+
+* https://jinleili.github.io/learn-wgpu-zh/[중국어판: 앱 통합 및 디버깅 관련 장 추가]
+
+=== 후원자분들께 감사드리며
+
+이 튜토리얼을 후원해 주신 다음 분들께 특별히 감사드립니다.
+
+* David Laban
+* Bernard Llanos
+* Ian Gowen
+* Aron Granberg
+* 折登 樹
+* Julius Liu
+* Jani Turkia
+* Lions Heart
+* Filip
+* IC
+* papyDoctor
+* Feng Liang
+* Jan Šipr
+* Joris Willems
+* Mattia Samiolo
+* Lennart
+* Paul E Hansen
+* Gunstein Vatnar
+* Nico Arbogast
+* Dude
+* Youngsuk Kim
+* Alexander Kabirov
+* charlesk
+* Danny McGee
+* yutani
+* Eliot Bolduc
+* Ben Anderson
+* Thunk
+* Craft Links
+* Zeh Fernando
+* Ken K
+* Ryan
+* Felix
+* Tema
+* 大典 加藤
+* Andrea Postal
+* Davide Prati
+* dadofboi
+* Beryesa
+* Dzianis Sheka
+* George Offley
+* Imbris
+* Maximilian Temeschinko
+* Michael Trainor

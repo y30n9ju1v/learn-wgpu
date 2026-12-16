@@ -1,0 +1,190 @@
+ifndef::imagesdir[:imagesdir: images]
+ifndef::stem[:stem: latexmath]
+ifndef::xrefstyle[:xrefstyle: short]
+
+[[ch-08-depth-buffer]]
+== 깊이 버퍼(The Depth Buffer)
+
+앞선 예제의 결과를 다른 각도에서 자세히 살펴보겠습니다.
+
+[[fig-t08-depth-problems]]
+.깊이 테스트가 없어 뒤쪽 모델이 앞쪽 모델 위로 겹쳐 그려지는 문제
+image::t08-depth_problems.png[깊이 버퍼가 없을 때 발생하는 렌더링 순서 문제]
+
+뒤쪽에 있어야 할 모델들이 앞쪽 모델보다 먼저 보이도록 덮어 그려지고 있습니다. 이는 그리기 순서(draw order) 때문에 발생하는 현상입니다. 기본적으로 새로 그려지는 객체의 픽셀 데이터가 기존 픽셀 데이터를 덮어쓰기 때문입니다.
+
+이 문제를 해결하는 방법은 크게 두 가지입니다. 데이터를 뒤에서 앞으로(back-to-front) 정렬하여 그리거나, **깊이 버퍼(depth buffer)**를 사용하는 것입니다.
+
+=== 뒤에서 앞으로 정렬하기
+
+이 방식은 2D 렌더링에서 널리 쓰입니다. 2D에서는 무엇이 앞에 있고 무엇이 뒤에 있는지 z-순서(z-order)만으로 쉽게 판단할 수 있기 때문입니다. 하지만 3D 렌더링에서는 카메라 각도에 따라 객체의 앞뒤 순서가 계속 바뀌기 때문에 훨씬 까다로워집니다.
+
+간단한 해결책으로 모든 객체를 카메라 위치로부터의 거리순으로 정렬하는 방법을 생각해 볼 수 있습니다. 그러나 이 방식에는 치명적인 결함이 있습니다. 큰 객체가 작은 객체 뒤에 있을 때, 실제로는 작은 객체보다 앞에 있어야 할 큰 객체의 일부분이 뒤로 가려져 그려질 수 있습니다. 또한 **자기 자신**과 겹치는 복잡한 객체에서도 문제가 발생합니다.
+
+이 문제를 제대로 해결하려면 픽셀 단위의 정밀도가 필요합니다. 바로 여기서 **깊이 버퍼**가 등장합니다.
+
+=== 픽셀의 깊이
+
+깊이 버퍼는 렌더링된 픽셀의 z 좌표를 저장하는 흑백 텍스처입니다. wgpu는 새 픽셀을 그릴 때 이 깊이 버퍼를 참조하여 기존 데이터를 덮어쓸지 유지할지 결정합니다. 이 기법을 **깊이 테스트(depth testing)**라고 합니다. 깊이 테스트를 사용하면 객체를 일일이 정렬하지 않고도 그리기 순서 문제를 깔끔하게 해결할 수 있습니다.
+
+먼저 ``texture.rs``에 깊이 텍스처를 생성하는 함수를 추가하겠습니다.
+
+[source,rust]
+----
+impl Texture {
+    pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float; // 1.
+    
+    pub fn create_depth_texture(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration, label: &str) -> Self {
+        let size = wgpu::Extent3d { // 2.
+            width: config.width.max(1),
+            height: config.height.max(1),
+            depth_or_array_layers: 1,
+        };
+        let desc = wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: Self::DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT // 3.
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        };
+        let texture = device.create_texture(&desc);
+
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(
+            &wgpu::SamplerDescriptor { // 4.
+                address_mode_u: wgpu::AddressMode::ClampToEdge,
+                address_mode_v: wgpu::AddressMode::ClampToEdge,
+                address_mode_w: wgpu::AddressMode::ClampToEdge,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+                compare: Some(wgpu::CompareFunction::LessEqual), // 5.
+                lod_min_clamp: 0.0,
+                lod_max_clamp: 100.0,
+                ..Default::default()
+            }
+        );
+
+        Self { texture, view, sampler }
+    }
+}
+----
+
+. ``DEPTH_FORMAT``은 ``render_pipeline``의 깊이 단계(depth stage)를 구성할 때와 깊이 텍스처 자체를 생성할 때 모두 필요합니다.
+. 화면이 올바르게 렌더링되려면 깊이 텍스처의 크기가 화면 크기와 같아야 합니다. ``config``를 사용해 서피스 텍스처와 동일한 크기의 깊이 텍스처를 만듭니다.
+. 이 텍스처에 렌더링을 수행해야 하므로 ``RENDER_ATTACHMENT`` 플래그를 추가해야 합니다.
+. 기술적으로 깊이 텍스처에 샘플러가 반드시 필요한 것은 아니지만, ``Texture`` 구조체가 샘플러 필드를 요구하고 추후 깊이 텍스처를 샘플링하고 싶을 때도 필요하므로 함께 생성합니다.
+. 깊이 텍스처를 화면에 렌더링하기로 했다면 ``CompareFunction::LessEqual``을 사용해야 합니다. 이는 GLSL에서 ``sampler_comparison`` 및 ``textureSampleCompare()``가 ``texture()`` 함수와 상호작용하는 방식 때문입니다.
+
+이제 ``State::new()``에서 ``depth_texture``를 생성합니다.
+
+[source,rust]
+----
+let depth_texture = texture::Texture::create_depth_texture(&device, &config, "depth_texture");
+----
+
+깊이 테스트를 활성화하도록 ``render_pipeline``도 수정합니다.
+
+[source,rust]
+----
+let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    // ...
+    depth_stencil: Some(wgpu::DepthStencilState {
+        format: texture::Texture::DEPTH_FORMAT,
+        depth_write_enabled: Some(true),
+        depth_compare: Some(wgpu::CompareFunction::Less), // 1.
+        stencil: wgpu::StencilState::default(), // 2.
+        bias: wgpu::DepthBiasState::default(),
+    }),
+    // ...
+});
+----
+
+. ``depth_compare`` 함수는 새 픽셀을 언제 폐기할지 결정합니다. ``Less``를 사용하면 픽셀이 앞에서 뒤 순서로 그려집니다. https://docs.rs/wgpu/latest/wgpu/enum.CompareFunction.html[CompareFunction]에서 사용할 수 있는 다른 값들은 다음과 같습니다.
++
+[source,rust]
+----
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum CompareFunction {
+    Undefined = 0,
+    Never = 1,
+    Less = 2,
+    Equal = 3,
+    LessEqual = 4,
+    Greater = 5,
+    NotEqual = 6,
+    GreaterEqual = 7,
+    Always = 8,
+}
+----
+
+. **스텐실 버퍼(stencil buffer)**라는 또 다른 종류의 버퍼도 존재합니다. 스텐실 버퍼와 깊이 버퍼를 같은 텍스처에 함께 저장하는 것이 일반적입니다. ``stencil`` 필드는 스텐실 테스트에 사용되는 값들을 제어합니다. 여기서는 스텐실 버퍼를 사용하지 않으므로 기본값을 지정합니다. 스텐실 버퍼는 나중에 별도로 다루겠습니다.
+
+``depth_texture``를 ``State``에 저장하는 것도 잊지 마세요.
+
+[source,rust]
+----
+pub struct State {
+    // ...
+    depth_texture: Texture,
+    // ...
+}
+
+async fn new(window: Window) -> Self {
+    // ...
+    
+    Self {
+        // ...
+        depth_texture,
+        // ...
+    }
+}
+----
+
+창 크기가 바뀔 때 새 ``depth_texture``와 뷰를 생성하도록 ``resize()`` 메서드도 반드시 수정해야 합니다.
+
+[source,rust]
+----
+fn resize(&mut self, width: u32, height: u32) {
+    // ...
+
+    self.depth_texture = texture::Texture::create_depth_texture(&self.device, &self.config, "depth_texture");
+
+    // ...
+}
+----
+
+``depth_texture``는 반드시 ``config``를 갱신한 **뒤에** 갱신해야 합니다. 그렇지 않으면 ``depth_texture``의 크기가 ``surface`` 텍스처의 크기와 달라져 프로그램이 크래시됩니다.
+
+마지막으로 수정할 곳은 ``render()`` 함수입니다. ``depth_texture``를 생성하긴 했지만 아직 사용하고 있지는 않습니다. 렌더 패스의 ``depth_stencil_attachment``에 연결하여 사용합니다.
+
+[source,rust]
+----
+let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    // ...
+    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+        view: &self.depth_texture.view,
+        depth_ops: Some(wgpu::Operations {
+            load: wgpu::LoadOp::Clear(1.0),
+            store: wgpu::StoreOp::Store,
+        }),
+        stencil_ops: None,
+    }),
+});
+----
+
+이것으로 작업은 모두 끝입니다! 셰이더 코드는 전혀 수정할 필요가 없습니다. 애플리케이션을 실행하면 깊이 문제가 깔끔하게 해결된 것을 확인할 수 있습니다.
+
+[[fig-t08-forest-fixed]]
+.깊이 버퍼를 적용하여 앞뒤 가림이 올바르게 해결된 나무 숲
+image::t08-forest_fixed.png[깊이 버퍼 적용 후 올바르게 렌더링된 나무 숲]
+
+=== 도전 과제
+
+깊이 버퍼 역시 하나의 텍스처이므로 셰이더에서 샘플링할 수 있습니다. 깊이 텍스처용 바인드 그룹을 새로 만들거나 기존 바인드 그룹을 재사용하여 깊이 버퍼의 내용을 화면에 렌더링해 보세요.

@@ -1,0 +1,1276 @@
+ifndef::imagesdir[:imagesdir: images]
+ifndef::stem[:stem: latexmath]
+ifndef::xrefstyle[:xrefstyle: short]
+
+[[ch-13-hdr-rendering]]
+== 하이 다이내믹 레인지(HDR) 렌더링
+
+지금까지 우리는 sRGB 색 공간을 사용해 장면을 렌더링해 왔습니다. 이 방식도 기본적인 렌더링에는 문제없지만, 조명 표현에는 한계가 있습니다. 대부분의 시스템에서 서피스(surface) 텍스처 포맷으로 ``TextureFormat::Bgra8UnormSrgb``를 사용하는데, 이는 빨강(R), 초록(G), 파랑(B), 알파(A) 채널에 각각 8비트를 할당한다는 뜻입니다. 각 채널은 0부터 255까지의 정수로 저장되며, 셰이더에서는 0.0에서 1.0 사이의 부동소수점 값으로 변환되어 다뤄집니다. 요약하자면 8비트 텍스처에서는 채널당 표현할 수 있는 값이 256가지뿐입니다.
+
+더 큰 문제는 이 정밀도의 대부분이 장면의 어두운 영역을 표현하는 데 쓰인다는 점입니다. 그 결과 전구처럼 밝은 물체와 태양처럼 극도로 밝은 물체가 모두 최대 밝기인 1.0으로 잘려 똑같은 값을 갖게 됩니다. 이런 한계 때문에 사실적인 조명을 구현하기가 어렵습니다. 따라서 이번 장에서는 렌더링 시스템을 **하이 다이내믹 레인지**(High Dynamic Range, HDR) 방식으로 전환하여 장면에 더 풍부한 표현력을 부여하고, 향후 물리 기반 렌더링(Physically Based Rendering, PBR) 같은 고급 기법을 적용할 수 있는 기반을 마련하겠습니다.
+
+=== 하이 다이내믹 레인지(HDR)란 무엇인가?
+
+쉽게 말해 HDR 텍스처는 픽셀당 더 많은 비트를 사용하는 텍스처입니다. 이에 더해 HDR 텍스처는 정수가 아니라 부동소수점 값으로 저장됩니다. 덕분에 텍스처가 1.0보다 큰 밝기 값을 가질 수 있으며, 아주 밝은 물체들 사이의 밝기 차이도 폭넓게(높은 동적 범위로) 표현할 수 있습니다.
+
+=== HDR로 전환하기
+
+이 글을 쓰는 시점에서 wgpu는 ``TextureFormat::Rgba16Float`` 같은 부동소수점 포맷을 서피스 텍스처 포맷으로 직접 사용하는 것을 허용하지 않습니다(어차피 모든 모니터가 이를 지원하는 것도 아닙니다). 따라서 먼저 장면을 HDR 포맷 텍스처에 렌더링한 뒤, **톤 매핑**(tone mapping)이라는 기법을 사용해 ``TextureFormat::Bgra8UnormSrgb``처럼 서피스가 지원하는 포맷으로 변환해야 합니다.
+
+[NOTE]
+====
+wgpu에서 HDR 서피스 텍스처를 지원하는 방안에 대한 논의가 진행 중입니다. 관심이 있다면 관련 GitHub 이슈(https://github.com/gfx-rs/wgpu/issues/2920)를 참고해 보세요.
+====
+
+본격적인 톤 매핑에 앞서 먼저 렌더링 대상 텍스처를 HDR 텍스처로 전환하겠습니다.
+
+``hdr.rs`` 파일을 새로 만들고 다음 코드를 작성합니다.
+
+[source,rust]
+----
+use wgpu::Operations;
+
+use crate::{create_render_pipeline, texture};
+
+/// 렌더 텍스처를 소유하고 톤 매핑을 제어합니다
+pub struct HdrPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    texture: texture::Texture,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    layout: wgpu::BindGroupLayout,
+}
+
+impl HdrPipeline {
+    pub fn new(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> Self {
+        let width = config.width;
+        let height = config.height;
+
+        // `Rgba32Float`을 사용할 수도 있지만, 렌더링 대상으로 사용하려면
+        // 추가 기능을 활성화해야 합니다.
+        let format = wgpu::TextureFormat::Rgba16Float;
+
+        let texture = texture::Texture::create_2d_texture(
+            device,
+            width,
+            height,
+            format,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            wgpu::FilterMode::Nearest,
+            Some("Hdr::texture"),
+        );
+
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Hdr::layout"),
+            entries: &[
+                // HDR 텍스처
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Hdr::bind_group"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&texture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&texture.sampler),
+                },
+            ],
+        });
+
+        // 셰이더는 바로 다음 절에서 작성합니다
+        let shader = wgpu::include_wgsl!("hdr.wgsl");
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+
+        let pipeline = create_render_pipeline(
+            device,
+            &pipeline_layout,
+            config.format.add_srgb_suffix(),
+            None,
+            // 셰이더 안에서 수학 계산으로 정점 데이터를 생성하므로
+            // 정점 버퍼가 필요 없습니다
+            &[],
+            wgpu::PrimitiveTopology::TriangleList,
+            shader,
+        );
+
+        Self {
+            pipeline,
+            bind_group,
+            layout,
+            texture,
+            width,
+            height,
+            format,
+        }
+    }
+
+    /// HDR 텍스처의 크기를 조정합니다
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        self.texture = texture::Texture::create_2d_texture(
+            device,
+            width,
+            height,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            wgpu::FilterMode::Nearest,
+            Some("Hdr::texture"),
+        );
+        self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Hdr::bind_group"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.texture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.texture.sampler),
+                },
+            ],
+        });
+        self.width = width;
+        self.height = height;
+    }
+
+    /// HDR 텍스처 뷰를 반환합니다
+    pub fn view(&self) -> &wgpu::TextureView {
+        &self.texture.view
+    }
+
+    /// HDR 텍스처의 포맷을 반환합니다
+    pub fn format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
+    /// 내부 HDR 텍스처를 매개변수로 전달된 [TextureView]에 렌더링합니다
+    pub fn process(&self, encoder: &mut wgpu::CommandEncoder, output: &wgpu::TextureView) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Hdr::process"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &output,
+                resolve_target: None,
+                ops: Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+----
+
+위 코드에서 ``create_render_pipeline``에 새 매개변수 ``topology``가 추가된 것을 눈치채셨을 것입니다. 해당 함수의 변경 내용은 다음과 같습니다.
+
+[source,rust]
+----
+fn create_render_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    color_format: wgpu::TextureFormat,
+    depth_format: Option<wgpu::TextureFormat>,
+    vertex_layouts: &[Option<wgpu::VertexBufferLayout>],
+    topology: wgpu::PrimitiveTopology, // 새로 추가!
+    shader: wgpu::ShaderModuleDescriptor,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(shader);
+
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        // ...
+        primitive: wgpu::PrimitiveState {
+            topology, // 새로 추가!
+            // ...
+        },
+        // ...
+    })
+}
+----
+
+=== 톤 매핑
+
+**톤 매핑**(tonemapping)은 HDR 이미지를 표준 동적 범위(Standard Dynamic Range, SDR — 보통 sRGB)로 변환하는 과정입니다. 어떤 톤 매핑 곡선을 사용할지는 전적으로 예술적 의도에 따라 선택할 수 있지만, 이 책에서는 게임 산업과 영화 산업 전반에서 널리 쓰이는 **ACES**(Academy Color Encoding System) 톤 매핑을 사용하겠습니다.
+
+이제 셰이더를 작성해 보겠습니다. ``hdr.wgsl`` 파일을 생성하고 다음 코드를 입력합니다.
+
+[source,wgsl]
+----
+// HDR 값을 선형 SDR 값으로 매핑합니다
+// 참고: http://www.oscars.org/science-technology/sci-tech-projects/aces
+fn aces_tone_map(hdr: vec3<f32>) -> vec3<f32> {
+    let m1 = mat3x3(
+        0.59719, 0.07600, 0.02840,
+        0.35458, 0.90834, 0.13383,
+        0.04823, 0.01566, 0.83777,
+    );
+    let m2 = mat3x3(
+        1.60475, -0.10208, -0.00327,
+        -0.53108,  1.10813, -0.07276,
+        -0.07367, -0.00605,  1.07602,
+    );
+    let v = m1 * hdr;
+    let a = v * (v + 0.0245786) - 0.000090537;
+    let b = v * (0.983729 * v + 0.4329510) + 0.238081;
+    return clamp(m2 * (a / b), vec3(0.0), vec3(1.0));
+}
+
+struct VertexOutput {
+    @location(0) uv: vec2<f32>,
+    @builtin(position) clip_position: vec4<f32>,
+};
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vi: u32,
+) -> VertexOutput {
+    var out: VertexOutput;
+    // 화면 전체를 덮는 삼각형을 생성합니다
+    out.uv = vec2<f32>(
+        f32((vi << 1u) & 2u),
+        f32(vi & 2u),
+    );
+    out.clip_position = vec4<f32>(out.uv * 2.0 - 1.0, 0.0, 1.0);
+    // 이미지가 상하 반전되지 않도록 y 좌표를 뒤집습니다
+    out.uv.y = 1.0 - out.uv.y;
+    return out;
+}
+
+@group(0)
+@binding(0)
+var hdr_image: texture_2d<f32>;
+
+@group(0)
+@binding(1)
+var hdr_sampler: sampler;
+
+@fragment
+fn fs_main(vs: VertexOutput) -> @location(0) vec4<f32> {
+    let hdr = textureSample(hdr_image, hdr_sampler, vs.uv);
+    let sdr = aces_tone_map(hdr.rgb);
+    return vec4(sdr, hdr.a);
+}
+----
+
+이제 기본 렌더 파이프라인에서 HDR 텍스처를 사용하도록 연결할 수 있습니다. 먼저 ``State`` 구조체에 ``HdrPipeline``을 추가합니다.
+
+[source,rust]
+----
+// lib.rs
+
+mod hdr; // 새로 추가!
+
+// ...
+
+pub struct State {
+    // ...
+    // 새로 추가!
+    hdr: hdr::HdrPipeline,
+}
+
+impl State {
+    pub fn new(window: Window) -> anyhow::Result<Self> {
+        // ...
+        // 새로 추가!
+        let hdr = hdr::HdrPipeline::new(&device, &config);
+
+        // ...
+
+        Self {
+            // ...
+            hdr, // 새로 추가!
+        }
+    }
+}
+----
+
+창 크기가 변경될 때 ``HdrPipeline``의 ``resize()`` 메서드도 함께 호출해야 합니다.
+
+[source,rust]
+----
+fn resize(&mut self, width: u32, height: u32) {
+    // 변경됨!
+    if width > 0 && height > 0 {
+        // ...
+        self.hdr
+            .resize(&self.device, new_size.width, new_size.height);
+        // ...
+    }
+}
+----
+
+다음으로 ``render()``에서 메인 ``RenderPass``가 서피스 텍스처 대신 HDR 텍스처에 그리도록 변경합니다.
+
+[source,rust]
+----
+// render()
+let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+    label: Some("Render Pass"),
+    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        view: self.hdr.view(), // 변경됨!
+        resolve_target: None,
+        ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color {
+                r: 0.1,
+                g: 0.2,
+                b: 0.3,
+                a: 1.0,
+            }),
+            store: wgpu::StoreOp::Store,
+        },
+    })],
+    depth_stencil_attachment: Some(
+        // ...
+    ),
+});
+----
+
+마지막으로 프레임의 모든 물체를 그린 뒤, 서피스 텍스처(``&view``)를 출력 대상으로 삼아 톤 매핑 패스를 실행합니다.
+
+[source,rust]
+----
+// 새로 추가!
+// 톤 매핑 적용
+self.hdr.process(&mut encoder, &view);
+----
+
+생각보다 간단하게 HDR 파이프라인으로 전환할 수 있습니다. HDR을 적용하기 전과 후의 화면을 비교해 보겠습니다.
+
+[[fig-t13-before-hdr]]
+.HDR과 ACES 톤 매핑 적용 전 장면
+image::t13-before-hdr.png[HDR 적용 전 화면]
+
+[[fig-t13-after-hdr]]
+.HDR과 ACES 톤 매핑 적용 후 장면
+image::t13-after-hdr.png[HDR 적용 후 화면]
+
+=== HDR 텍스처 불러오기
+
+이제 HDR 렌더 버퍼를 갖추었으므로 HDR 텍스처를 본격적으로 활용할 수 있습니다. HDR 텍스처의 가장 대표적인 용도 중 하나는 **환경 맵**(environment map) 형태로 주변 조명 정보를 저장하는 것입니다.
+
+환경 맵은 물체에 빛을 비추거나 반사를 표현하는 데 쓰이며, **스카이박스**(skybox)를 만드는 데에도 사용됩니다. 이제 HDR 텍스처를 이용해 스카이박스를 만들어 볼 텐데, 그전에 먼저 환경 맵이 어떤 형식으로 저장되는지 알아보겠습니다.
+
+=== 등장방형도법(Equirectangular) 텍스처
+
+**등장방형도법**(equirectangular) 텍스처는 구(sphere) 표면을 등장방형 투영(equirectangular projection)을 이용해 직사각형 평면에 펼쳐 놓은 텍스처입니다. 흔히 볼 수 있는 직사각형 세계 지도가 바로 이 투영법의 대표적인 예입니다.
+
+이 투영법은 구의 경도(longitude)를 텍스처의 가로 좌표에, 위도(latitude)를 세로 좌표에 매핑합니다. 따라서 텍스처의 세로 중앙선은 구의 적도(위도 0°), 가로 중앙선은 본초 자오선(경도 0°)에 해당합니다. 왼쪽과 오른쪽 끝은 날짜 변경선(+180° / -180° 경도)이며, 위쪽과 아래쪽 끝은 각각 북극(위도 90°)과 남극(위도 -90°)에 대응합니다.
+
+[[fig-t13-equirectangular]]
+.등장방형도법의 위도와 경도 매핑 구조
+image::t13-equirectangular.svg[등장방형도법 다이어그램]
+
+이 투영법은 단순하고 다루기 쉬워서 구면 텍스처를 저장하는 데 가장 널리 쓰입니다. 이번 장에서 사용할 실제 하늘 환경 맵은 다음과 같습니다.
+
+[[fig-t13-kloofendal-sky]]
+.예제에 사용할 등장방형도법 하늘 환경 맵
+image::t13-kloofendal_43d_clear_puresky.jpg[등장방형도법 하늘 스카이박스 이미지]
+
+=== 큐브 맵
+
+수학 계산을 통해 등장방형도법 맵을 직접 샘플링할 수도 있지만, 환경 맵을 **큐브 맵**(cube map)으로 변환해 두면 사용하기 훨씬 편리합니다.
+
+[NOTE]
+====
+큐브 맵은 6개의 레이어(layer)로 구성된 특수한 텍스처입니다. 각 레이어는 X, Y, Z 축에 정렬된 가상의 정육면체의 여섯 면에 하나씩 대응합니다. 레이어는 **+X, -X, +Y, -Y, +Z, -Z** 순서로 저장됩니다.
+====
+
+큐브 텍스처를 저장할 수 있도록 ``texture.rs``에 ``CubeTexture`` 구조체를 새로 정의하겠습니다.
+
+[source,rust]
+----
+pub struct CubeTexture {
+    texture: wgpu::Texture,
+    sampler: wgpu::Sampler,
+    view: wgpu::TextureView,
+}
+
+impl CubeTexture {
+    pub fn create_2d(
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        mip_level_count: u32,
+        usage: wgpu::TextureUsages,
+        mag_filter: wgpu::FilterMode,
+        label: Option<&str>,
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label,
+            size: wgpu::Extent3d {
+                width,
+                height,
+                // 정육면체는 6개의 면을 가지므로 6개의 레이어가 필요합니다
+                depth_or_array_layers: 6,
+            },
+            mip_level_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label,
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            array_layer_count: Some(6),
+            ..Default::default()
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        Self {
+            texture,
+            sampler,
+            view,
+        }
+    }
+
+    pub fn texture(&self) -> &wgpu::Texture { &self.texture }
+
+    pub fn view(&self) -> &wgpu::TextureView { &self.view }
+
+    pub fn sampler(&self) -> &wgpu::Sampler { &self.sampler }
+
+}
+----
+
+이제 HDR 이미지를 불러와 큐브 텍스처로 변환하는 코드를 작성할 준비가 되었습니다.
+
+=== 컴퓨트 셰이더
+
+지금까지는 렌더 파이프라인(render pipeline)만 사용해 왔지만, 이번 기회에 **컴퓨트 파이프라인**(compute pipeline)과 **컴퓨트 셰이더**(compute shader)를 소개하겠습니다. 컴퓨트 파이프라인은 렌더 파이프라인보다 설정이 훨씬 간단합니다. 파이프라인에 어떤 리소스를 사용할지, 어떤 코드를 실행할지, 그리고 GPU가 몇 개의 스레드로 작업을 처리할지만 알려주면 됩니다. 여기서는 컴퓨트 셰이더를 사용해 HDR 이미지로부터 큐브 텍스처의 각 픽셀 색상을 계산해 채워 넣겠습니다.
+
+컴퓨트 셰이더를 사용하려면 먼저 wgpu에서 해당 기능을 사용할 수 있도록 디바이스 요청 설정을 수정해야 합니다. ``lib.rs``에서 디바이스를 요청하는 코드를 다음과 같이 바꿉니다.
+
+[source,rust]
+----
+let (device, queue) = adapter
+    .request_device(
+        &wgpu::DeviceDescriptor {
+            label: None,
+            // 변경됨!
+            features: wgpu::Features::all_webgpu_mask(),
+            // 변경됨!
+            required_limits: wgpu::Limits::downlevel_defaults(),
+        },
+        None, // 트레이스 경로
+    )
+    .await
+    .unwrap();
+----
+
+[WARNING]
+====
+``downlevel_webgl2_defaults()``에서 ``downlevel_defaults()``로 변경된 점에 주목하세요. 이는 WebGL2 지원을 중단한다는 의미입니다. WebGL2는 컴퓨트 셰이더를 지원하지 않기 때문입니다. 반면 WebGPU는 처음부터 컴퓨트 셰이더를 염두에 두고 설계되었습니다.
+
+이에 따라 ``Cargo.toml``에서도 다음과 같은 ``webgl`` 피처를 제거해야 합니다.
+
+[source,toml]
+----
+wgpu = { version = "28.0", features = ["webgl"]}
+----
+====
+
+이제 wgpu에서 컴퓨트 셰이더를 사용할 수 있게 되었으니, ``resources.rs``에 HDR 이미지를 큐브 맵으로 불러오는 ``HdrLoader`` 구조체를 작성하겠습니다.
+
+[source,rust]
+----
+pub struct HdrLoader {
+    texture_format: wgpu::TextureFormat,
+    equirect_layout: wgpu::BindGroupLayout,
+    equirect_to_cubemap: wgpu::ComputePipeline,
+}
+
+impl HdrLoader {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::include_wgsl!("equirectangular.wgsl"));
+        let texture_format = wgpu::TextureFormat::Rgba32Float;
+        let equirect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("HdrLoader::equirect_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: texture_format,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&equirect_layout)],
+            immediate_size: 0,
+        });
+
+        let equirect_to_cubemap =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("equirect_to_cubemap"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some("compute_equirect_to_cubemap"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+
+        Self {
+            equirect_to_cubemap,
+            texture_format,
+            equirect_layout,
+        }
+    }
+
+    pub fn from_equirectangular_bytes(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        data: &[u8],
+        dst_size: u32,
+        label: Option<&str>,
+    ) -> anyhow::Result<texture::CubeTexture> {
+        let hdr_decoder = HdrDecoder::new(Cursor::new(data))?;
+        let meta = hdr_decoder.metadata();
+
+        #[cfg(not(target_arch="wasm32"))]
+        let pixels = {
+            let mut pixels = vec![[0.0, 0.0, 0.0, 0.0]; meta.width as usize * meta.height as usize];
+            hdr_decoder.read_image_transform(
+                |pix| {
+                    let rgb = pix.to_hdr();
+                    [rgb.0[0], rgb.0[1], rgb.0[2], 1.0f32]
+                },
+                &mut pixels[..],
+            )?;
+            pixels
+        };
+        #[cfg(target_arch="wasm32")]
+        let pixels = hdr_decoder.read_image_native()?
+            .into_iter()
+            .map(|pix| {
+                let rgb = pix.to_hdr();
+                [rgb.0[0], rgb.0[1], rgb.0[2], 1.0f32]
+            })
+            .collect::<Vec<_>>();
+
+        let src = texture::Texture::create_2d_texture(
+            device,
+            meta.width,
+            meta.height,
+            self.texture_format,
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            wgpu::FilterMode::Linear,
+            None,
+        );
+
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &src.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &bytemuck::cast_slice(&pixels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(src.size.width * std::mem::size_of::<[f32; 4]>() as u32),
+                rows_per_image: Some(src.size.height),
+            },
+            src.size,
+        );
+
+        let dst = texture::CubeTexture::create_2d(
+            device,
+            dst_size,
+            dst_size,
+            self.texture_format,
+            1,
+            // `dst` 텍스처에 직접 값을 쓸 것이므로
+            // `STORAGE_BINDING` 용도를 포함해야 합니다.
+            wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::FilterMode::Nearest,
+            label,
+        );
+
+        let dst_view = dst.texture().create_view(&wgpu::TextureViewDescriptor {
+            label,
+            // 보통 큐브 텍스처에는 `TextureViewDimension::Cube`를 쓰지만,
+            // `STORAGE_BINDING`에서는 해당 뷰 차원을 사용할 수 없습니다.
+            // 대신 큐브 텍스처의 레이어에 직접 접근할 수 있도록 D2Array를 지정합니다.
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label,
+            layout: &self.equirect_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&src.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&dst_view),
+                },
+            ],
+        });
+
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label });
+
+        let num_workgroups = (dst_size + 15) / 16;
+        pass.set_pipeline(&self.equirect_to_cubemap);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.dispatch_workgroups(num_workgroups, num_workgroups, 6);
+
+        drop(pass);
+
+        queue.submit([encoder.finish()]);
+
+        Ok(dst)
+    }
+}
+----
+
+``dispatch_workgroups`` 호출은 GPU에게 **워크그룹**(workgroup)이라는 배치 단위로 코드를 실행하라고 지시합니다. 각 워크그룹은 코드를 병렬로 실행하는 **인보케이션**(invocation)이라는 워커 스레드들로 이루어져 있으며, 워크그룹들은 ``dispatch_workgroups``에 전달한 크기의 3차원 격자 형태로 배치됩니다.
+
+이 예제에서는 각 면을 16×16 크기의 청크로 나누고, Z 차원에 큐브의 6개 레이어를 매핑했습니다.
+
+=== 컴퓨트 셰이더 작성하기
+
+이제 등장방형도법 텍스처를 큐브 텍스처로 변환하는 컴퓨트 셰이더를 작성하겠습니다. ``equirectangular.wgsl`` 파일을 만들고 코드를 부분별로 나누어 살펴보겠습니다.
+
+[source,wgsl]
+----
+const PI: f32 = 3.1415926535897932384626433832795;
+
+struct Face {
+    forward: vec3<f32>,
+    up: vec3<f32>,
+    right: vec3<f32>,
+}
+----
+
+여기서 두 가지를 확인해 주세요.
+
+. WGSL에는 내장 ``PI`` 상수가 없으므로 직접 정의해야 합니다.
+. 큐브 맵의 각 면은 고유한 방향(기준축)을 가지므로 이를 ``Face`` 구조체로 표현합니다.
+
+[source,wgsl]
+----
+@group(0)
+@binding(0)
+var src: texture_2d<f32>;
+
+@group(0)
+@binding(1)
+var dst: texture_storage_2d_array<rgba32float, write>;
+----
+
+필요한 바인딩은 두 개뿐입니다. 등장방형도법 원본 텍스처 ``src``와 출력 큐브 텍스처 ``dst``입니다. ``dst``에 대해 몇 가지 기억할 점이 있습니다.
+
+. ``dst``는 큐브 텍스처이지만, 내부적으로는 2D 텍스처 배열(``texture_storage_2d_array``)로 다룹니다.
+. 여기서 사용하는 바인딩 타입은 **스토리지 텍스처**(storage texture), 정확히는 배열 스토리지 텍스처입니다. 이는 텍스처에 직접 값을 쓸 수 있게 해 주는 특수한 바인딩입니다.
+. 스토리지 텍스처 바인딩을 사용할 때는 텍스처 포맷을 명시해야 합니다. 만약 다른 포맷의 텍스처를 바인딩하면 wgpu가 패닉을 일으킵니다.
+
+[source,wgsl]
+----
+@compute
+@workgroup_size(16, 16, 1)
+fn compute_equirect_to_cubemap(
+    @builtin(global_invocation_id)
+    gid: vec3<u32>,
+) {
+    // 텍스처 크기가 16(또는 32)으로 나누어떨어지지 않을 때
+    // 존재하지 않는 픽셀에 쓰지 않도록 경계를 검사합니다.
+    if gid.x >= u32(textureDimensions(dst).x) {
+        return;
+    }
+
+    var FACES: array<Face, 6> = array(
+        // FACES +X
+        Face(
+            vec3(1.0, 0.0, 0.0),  // forward
+            vec3(0.0, 1.0, 0.0),  // up
+            vec3(0.0, 0.0, -1.0), // right
+        ),
+        // FACES -X
+        Face (
+            vec3(-1.0, 0.0, 0.0),
+            vec3(0.0, 1.0, 0.0),
+            vec3(0.0, 0.0, 1.0),
+        ),
+        // FACES +Y
+        Face (
+            vec3(0.0, -1.0, 0.0),
+            vec3(0.0, 0.0, 1.0),
+            vec3(1.0, 0.0, 0.0),
+        ),
+        // FACES -Y
+        Face (
+            vec3(0.0, 1.0, 0.0),
+            vec3(0.0, 0.0, -1.0),
+            vec3(1.0, 0.0, 0.0),
+        ),
+        // FACES +Z
+        Face (
+            vec3(0.0, 0.0, 1.0),
+            vec3(0.0, 1.0, 0.0),
+            vec3(1.0, 0.0, 0.0),
+        ),
+        // FACES -Z
+        Face (
+            vec3(0.0, 0.0, -1.0),
+            vec3(0.0, 1.0, 0.0),
+            vec3(-1.0, 0.0, 0.0),
+        ),
+    );
+
+    // 큐브 맵의 각 면 기준 텍스처 좌표 계산
+    let dst_dimensions = vec2<f32>(textureDimensions(dst));
+    let cube_uv = vec2<f32>(gid.xy) / dst_dimensions * 2.0 - 1.0;
+
+    // cube_uv로부터 구면 방향 벡터 계산
+    let face = FACES[gid.z];
+    let spherical = normalize(face.forward + face.right * cube_uv.x + face.up * cube_uv.y);
+
+    // 등장방형도법 텍스처 상의 좌표 계산
+    let inv_atan = vec2(0.1591, 0.3183);
+    let eq_uv = vec2(atan2(spherical.z, spherical.x), asin(spherical.y)) * inv_atan + 0.5;
+    let eq_pixel = vec2<i32>(eq_uv * vec2<f32>(textureDimensions(src)));
+
+    // 컴퓨트 셰이더에서는 textureSample()을 사용할 수 없으므로 textureLoad()를 사용합니다
+    var sample = textureLoad(src, eq_pixel, 0);
+
+    textureStore(dst, gid.xy, gid.z, sample);
+}
+----
+
+코드에 주석을 달아 두었지만, 몇 가지 보충 설명을 덧붙이겠습니다.
+
+``@workgroup_size`` 속성은 하나의 워크그룹 내부의 로컬 인보케이션 격자 크기를 지정합니다. 여기서는 각 워크그룹을 16×16×1 격자로 설정했으므로, 워크그룹 하나당 256개의 스레드가 병렬로 작업하게 됩니다.
+
+[WARNING]
+====
+WebGPU 기본 제한에서는 각 워크그룹당 최대 256개의 스레드(인보케이션)만 허용됩니다.
+====
+
+이제 ``State::new()`` 함수 안에서 환경 맵을 불러올 수 있습니다.
+
+[source,rust]
+----
+let hdr_loader = resources::HdrLoader::new(&device);
+let sky_bytes = resources::load_binary("pure-sky.hdr").await?;
+let sky_texture = hdr_loader.from_equirectangular_bytes(
+    &device,
+    &queue,
+    &sky_bytes,
+    1080,
+    Some("Sky Texture"),
+)?;
+----
+
+=== 스카이박스
+
+이제 렌더링할 환경 맵이 준비되었으니 스카이박스를 만들어 보겠습니다. 스카이박스를 렌더링하는 방법은 여러 가지가 있습니다. 전통적인 방법은 정육면체를 하나 그리고 그 위에 환경 맵을 입히는 것인데, 이 방식은 정육면체의 모서리나 꼭짓점처럼 면이 만나는 부분에 이음새(artifact)가 생길 수 있습니다.
+
+그 대신 여기서는 화면 전체를 덮는 삼각형을 렌더링하고, 각 픽셀의 시선 방향(view direction)을 계산해 큐브 텍스처를 직접 샘플링하는 방식을 사용하겠습니다. 먼저 환경 맵을 셰이더에 바인딩하기 위한 바인드 그룹을 ``new()``에 추가합니다.
+
+[source,rust]
+----
+let environment_layout =
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("environment_layout"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::Cube,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                count: None,
+            },
+        ],
+    });
+
+let environment_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    label: Some("environment_bind_group"),
+    layout: &environment_layout,
+    entries: &[
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(&sky_texture.view()),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: wgpu::BindingResource::Sampler(sky_texture.sampler()),
+        },
+    ],
+});
+----
+
+이제 스카이박스를 그릴 렌더 파이프라인을 생성합니다.
+
+[source,rust]
+----
+// 새로 추가!
+let sky_pipeline = {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Sky Pipeline Layout"),
+        bind_group_layouts: &[Some(&camera_bind_group_layout), Some(&environment_layout)],
+        immediate_size: 0,
+    });
+    let shader = wgpu::include_wgsl!("sky.wgsl");
+    create_render_pipeline(
+        &device,
+        &layout,
+        hdr.format(),
+        Some(texture::Texture::DEPTH_FORMAT),
+        &[],
+        wgpu::PrimitiveTopology::TriangleList,
+        shader,
+    )
+};
+----
+
+한 가지 주목할 점이 있습니다. ``create_render_pipeline()``에 프리미티브 토폴로지 매개변수를 추가했을 뿐 아니라, 깊이 비교 함수도 ``CompareFunction::LessEqual``로 변경했습니다(그 이유는 아래 스카이 셰이더에서 설명하겠습니다). 변경된 코드는 다음과 같습니다.
+
+[source,rust]
+----
+fn create_render_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    color_format: wgpu::TextureFormat,
+    depth_format: Option<wgpu::TextureFormat>,
+    vertex_layouts: &[Option<wgpu::VertexBufferLayout>],
+    topology: wgpu::PrimitiveTopology, // 새로 추가!
+    shader: wgpu::ShaderModuleDescriptor,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(shader);
+
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        // ...
+        primitive: wgpu::PrimitiveState {
+            topology, // 새로 추가!
+            // ...
+        },
+        depth_stencil: depth_format.map(|format| wgpu::DepthStencilState {
+            format,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual), // 변경됨!
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        // ...
+    })
+}
+----
+
+새로 만든 바인드 그룹과 파이프라인을 ``State`` 구조체에도 추가하는 것을 잊지 마세요.
+
+[source,rust]
+----
+pub struct State {
+    // ...
+    // 새로 추가!
+    hdr: hdr::HdrPipeline,
+    environment_bind_group: wgpu::BindGroup,
+    sky_pipeline: wgpu::RenderPipeline,
+}
+
+// ...
+impl State {
+    async fn new(window: Arc<Window>) -> anyhow::Result<State> {
+        // ...
+        Ok(Self {
+            // ...
+            // 새로 추가!
+            hdr,
+            environment_bind_group,
+            sky_pipeline,
+            debug,
+        })
+    }
+}
+----
+
+이제 ``sky.wgsl`` 셰이더를 살펴보겠습니다.
+
+[source,wgsl]
+----
+struct Camera {
+    view_pos: vec4<f32>,
+    view: mat4x4<f32>,
+    view_proj: mat4x4<f32>,
+    inv_proj: mat4x4<f32>,
+    inv_view: mat4x4<f32>,
+}
+@group(0) @binding(0)
+var<uniform> camera: Camera;
+
+@group(1)
+@binding(0)
+var env_map: texture_cube<f32>;
+@group(1)
+@binding(1)
+var env_sampler: sampler;
+
+struct VertexOutput {
+    @builtin(position) frag_position: vec4<f32>,
+    @location(0) clip_position: vec4<f32>,
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) id: u32,
+) -> VertexOutput {
+    let uv = vec2<f32>(vec2<u32>(
+        id & 1u,
+        (id >> 1u) & 1u,
+    ));
+    var out: VertexOutput;
+    // out.clip_position = vec4(uv * vec2(4.0, -4.0) + vec2(-1.0, 1.0), 0.0, 1.0);
+    out.clip_position = vec4(uv * 4.0 - 1.0, 1.0, 1.0);
+    out.frag_position = vec4(uv * 4.0 - 1.0, 1.0, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let view_pos_homogeneous = camera.inv_proj * in.clip_position;
+    let view_ray_direction = view_pos_homogeneous.xyz / view_pos_homogeneous.w;
+    var ray_direction = normalize((camera.inv_view * vec4(view_ray_direction, 0.0)).xyz);
+
+    let sample = textureSample(env_map, env_sampler, ray_direction);
+    return sample;
+}
+----
+
+동작 과정을 단계별로 정리하면 다음과 같습니다.
+
+. 정점 셰이더에서 화면 크기의 두 배에 달하는 큰 삼각형을 깊이 값 1.0(원평면)에 생성합니다. 깊이 비교 함수가 ``LessEqual``이므로 다른 물체가 그려지지 않은 배경 픽셀에서만 통과합니다.
+. 프래그먼트 셰이더에서 클립 좌표로부터 시선 방향을 복원합니다. 먼저 역투영 행렬(``inv_proj``)로 클립 좌표를 뷰 공간의 방향으로 변환하고, 이어서 역뷰 행렬(``inv_view``)로 월드 공간의 방향 벡터를 얻습니다.
+. 이렇게 구한 월드 공간 방향 벡터로 큐브 맵(``env_map``)을 샘플링해 하늘 색상을 반환합니다.
+
+이 셰이더가 동작하려면 카메라 유니폼 구조체(``CameraUniform``)에 뷰 행렬, 역투영 행렬, 역뷰 행렬을 추가해야 합니다.
+
+[source,rust]
+----
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct CameraUniform {
+    view_position: [f32; 4],
+    view: [[f32; 4]; 4], // 새로 추가!
+    view_proj: [[f32; 4]; 4],
+    inv_proj: [[f32; 4]; 4], // 새로 추가!
+    inv_view: [[f32; 4]; 4], // 새로 추가!
+}
+
+impl CameraUniform {
+    fn new() -> Self {
+        Self {
+            view_position: [0.0; 4],
+            view: cgmath::Matrix4::identity().into(),
+            view_proj: cgmath::Matrix4::identity().into(),
+            inv_proj: cgmath::Matrix4::identity().into(), // 새로 추가!
+            inv_view: cgmath::Matrix4::identity().into(), // 새로 추가!
+        }
+    }
+
+    // 변경됨!
+    fn update_view_proj(&mut self, camera: &camera::Camera, projection: &camera::Projection) {
+        self.view_position = camera.position.to_homogeneous().into();
+        let proj = projection.calc_matrix();
+        let view = camera.calc_matrix();
+        let view_proj = proj * view;
+        self.view = view.into();
+        self.view_proj = view_proj.into();
+        self.inv_proj = proj.invert().unwrap().into();
+        self.inv_view = view.transpose().into();
+    }
+}
+----
+
+``shader.wgsl``과 ``light.wgsl``에 정의된 ``Camera`` 구조체도 동일하게 수정해야 합니다.
+
+[source,wgsl]
+----
+struct Camera {
+    view_pos: vec4<f32>,
+    view: mat4x4<f32>,
+    view_proj: mat4x4<f32>,
+    inv_proj: mat4x4<f32>,
+    inv_view: mat4x4<f32>,
+}
+var<uniform> camera: Camera;
+----
+
+[NOTE]
+====
+``Projection::calc_matrix()``에서 ``OPENGL_TO_WGPU_MATRIX``를 제거했다는 점을 눈치채셨을 수도 있습니다. 이 행렬을 그대로 두면 스카이박스의 투영이 어긋나는 문제가 발생합니다.
+
+[[fig-t13-project-error]]
+.OPENGL_TO_WGPU_MATRIX가 남아 있을 때 발생하는 스카이박스 투영 오류
+image::t13-project-error.png[스카이박스 투영 오류 화면]
+
+실제로는 해당 행렬이 꼭 필요하지 않으므로 제거해도 무방합니다.
+====
+
+=== 반사 효과
+
+이제 하늘이 생겼으니, 이 환경 맵을 조명과 반사 효과에도 활용해 보겠습니다. 아직 물리적으로 완전히 정확한 모델은 아니지만(물리 기반 렌더링은 이후에 다룹니다), 이미 환경 맵을 가지고 있으니 간단한 환경 반사를 추가해 볼 만합니다.
+
+환경 맵은 월드 공간 기준으로 정의되어 있으므로, 셰이더의 조명 계산을 탄젠트 공간이 아닌 **월드 공간**에서 수행하도록 바꿔야 합니다. 변경되는 부분이 많으므로 수정된 전체 셰이더 코드를 아래에 싣습니다.
+
+[source,wgsl]
+----
+// 정점 셰이더
+
+struct Camera {
+    view_pos: vec4<f32>,
+    view: mat4x4<f32>,
+    view_proj: mat4x4<f32>,
+    inv_proj: mat4x4<f32>,
+    inv_view: mat4x4<f32>,
+}
+@group(0) @binding(0)
+var<uniform> camera: Camera;
+
+struct Light {
+    position: vec3<f32>,
+    color: vec3<f32>,
+}
+@group(2) @binding(0)
+var<uniform> light: Light;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) tex_coords: vec2<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) tangent: vec3<f32>,
+    @location(4) bitangent: vec3<f32>,
+}
+struct InstanceInput {
+    @location(5) model_matrix_0: vec4<f32>,
+    @location(6) model_matrix_1: vec4<f32>,
+    @location(7) model_matrix_2: vec4<f32>,
+    @location(8) model_matrix_3: vec4<f32>,
+    @location(9) normal_matrix_0: vec3<f32>,
+    @location(10) normal_matrix_1: vec3<f32>,
+    @location(11) normal_matrix_2: vec3<f32>,
+}
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) tex_coords: vec2<f32>,
+    // 변경됨!
+    @location(1) world_position: vec3<f32>,
+    @location(2) world_view_position: vec3<f32>,
+    @location(3) world_light_position: vec3<f32>,
+    @location(4) world_normal: vec3<f32>,
+    @location(5) world_tangent: vec3<f32>,
+    @location(6) world_bitangent: vec3<f32>,
+}
+
+@vertex
+fn vs_main(
+    model: VertexInput,
+    instance: InstanceInput,
+) -> VertexOutput {
+    let model_matrix = mat4x4<f32>(
+        instance.model_matrix_0,
+        instance.model_matrix_1,
+        instance.model_matrix_2,
+        instance.model_matrix_3,
+    );
+    let normal_matrix = mat3x3<f32>(
+        instance.normal_matrix_0,
+        instance.normal_matrix_1,
+        instance.normal_matrix_2,
+    );
+
+    // 변경됨!
+    let world_position = model_matrix * vec4<f32>(model.position, 1.0);
+
+    var out: VertexOutput;
+    out.clip_position = camera.view_proj * world_position;
+    out.tex_coords = model.tex_coords;
+    out.world_normal = normalize(normal_matrix * model.normal);
+    out.world_tangent = normalize(normal_matrix * model.tangent);
+    out.world_bitangent = normalize(normal_matrix * model.bitangent);
+    out.world_position = world_position.xyz;
+    out.world_view_position = camera.view_pos.xyz;
+    return out;
+}
+
+// 프래그먼트 셰이더
+
+@group(0) @binding(0)
+var t_diffuse: texture_2d<f32>;
+@group(0)@binding(1)
+var s_diffuse: sampler;
+@group(0)@binding(2)
+var t_normal: texture_2d<f32>;
+@group(0) @binding(3)
+var s_normal: sampler;
+
+@group(3)
+@binding(0)
+var env_map: texture_cube<f32>;
+@group(3)
+@binding(1)
+var env_sampler: sampler;
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let object_color: vec4<f32> = textureSample(t_diffuse, s_diffuse, in.tex_coords);
+    let object_normal: vec4<f32> = textureSample(t_normal, s_normal, in.tex_coords);
+
+    // 새로 추가!
+    // 그람-슈미트(Gram-Schmidt) 과정으로 탄젠트와 바이탄젠트를 직교화합니다.
+    // 이를 통해 두 벡터가 서로 및 표면 법선과 수직을 이루도록 보장합니다.
+    let world_tangent = normalize(in.world_tangent - dot(in.world_tangent, in.world_normal) * in.world_normal);
+    let world_bitangent = cross(world_tangent, in.world_normal);
+
+    // 샘플링한 노멀을 월드 공간으로 변환
+    let TBN = mat3x3(
+        world_tangent,
+        world_bitangent,
+        in.world_normal,
+    );
+    let tangent_normal = object_normal.xyz * 2.0 - 1.0;
+    let world_normal = TBN * tangent_normal;
+
+    // 조명 계산용 벡터 생성
+    let light_dir = normalize(light.position - in.world_position);
+    let view_dir = normalize(in.world_view_position - in.world_position);
+    let half_dir = normalize(view_dir + light_dir);
+
+    let diffuse_strength = max(dot(world_normal, light_dir), 0.0);
+    let diffuse_color = light.color * diffuse_strength;
+
+    let specular_strength = pow(max(dot(world_normal, half_dir), 0.0), 32.0);
+    let specular_color = specular_strength * light.color;
+
+    // 새로 추가!
+    // 환경 반사 계산
+    let world_reflect = reflect(-view_dir, world_normal);
+    let reflection = textureSample(env_map, env_sampler, world_reflect).rgb;
+    let shininess = 0.1;
+
+    let result = (diffuse_color + specular_color) * object_color.xyz + reflection * shininess;
+
+    return vec4<f32>(result, object_color.a);
+}
+----
+
+반사 계산에 대해 잠시 살펴보겠습니다. ``view_dir``는 표면에서 카메라를 향하는 방향 벡터입니다. 그런데 반사 벡터를 구하려면 카메라에서 표면을 향하는 입사 방향이 필요하므로 ``view_dir``에 음수 부호를 붙입니다. 그다음 WGSL의 내장 ``reflect`` 함수로 ``-view_dir``를 ``world_normal`` 기준으로 반사시키면, 환경 맵에서 해당 방향의 하늘 색상을 샘플링할 수 있는 방향 벡터가 얻어집니다. 반사 성분만 따로 출력해 보면 다음과 같습니다.
+
+[[fig-t13-just-reflections]]
+.환경 맵 반사 성분만 시각화한 결과
+image::t13-just-reflections.png[반사 성분만 출력한 화면]
+
+조명, 텍스처, 스카이박스, 반사를 모두 합친 최종 장면은 다음과 같습니다.
+
+[[fig-t13-with-reflections]]
+.HDR, 스카이박스, 환경 반사가 모두 적용된 최종 장면
+image::t13-with-reflections.png[스카이박스와 반사가 적용된 최종 화면]
+
+=== WebGPU에서 출력이 너무 어둡게 보인다면?
+
+WebGPU는 서피스 출력 포맷으로 sRGB 텍스처 포맷을 직접 사용하는 것을 지원하지 않습니다. 이를 우회하려면 렌더링에 사용하는 텍스처 뷰(texture view)가 해당 포맷의 sRGB 버전을 사용하도록 만들어야 합니다. 먼저 서피스 설정(``SurfaceConfiguration``)에서 sRGB 뷰 포맷을 허용하도록 ``view_formats``를 지정합니다.
+
+[source,rust]
+----
+let config = wgpu::SurfaceConfiguration {
+    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+    format: surface_format,
+    width: size.width,
+    height: size.height,
+    present_mode: surface_caps.present_modes[0],
+    alpha_mode: surface_caps.alpha_modes[0],
+    // 새로 추가!
+    view_formats: vec![surface_format.add_srgb_suffix()],
+    desired_maximum_frame_latency: 2,
+};
+----
+
+그런 다음 ``State::render()``에서 sRGB 포맷이 활성화된 텍스처 뷰를 생성합니다.
+
+[source,rust]
+----
+let view = output
+    .texture
+    .create_view(&wgpu::TextureViewDescriptor {
+        format: Some(self.config.format.add_srgb_suffix()),
+        ..Default::default()
+    });
+----
+
+앞서 ``HdrPipeline::new()``에서 렌더 파이프라인을 생성할 때 ``config.format.add_srgb_suffix()``를 넘겼던 것도 바로 이 때문입니다. 파이프라인의 색상 포맷과 일치하지 않으면 sRGB가 활성화된 ``TextureView``와 함께 사용할 수 없습니다.
+
+이렇게 설정하면 WebGPU 환경에서도 의도한 대로 올바른 sRGB 밝기의 출력을 얻을 수 있습니다.

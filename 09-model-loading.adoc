@@ -1,0 +1,605 @@
+ifndef::imagesdir[:imagesdir: images]
+ifndef::stem[:stem: latexmath]
+ifndef::xrefstyle[:xrefstyle: short]
+
+[[ch-09-model-loading]]
+== 모델 로딩(Model Loading)
+
+지금까지는 모델을 코드로 직접 손수 작성해 왔습니다. 간단한 도형이라면 이 방법도 괜찮지만, 수많은 폴리곤으로 이루어진 복잡한 모델을 다루기에는 매우 비효율적입니다. 따라서 이번 장에서는 Blender 같은 3D 모델링 소프트웨어에서 만든 모델을 코드로 불러와 화면에 표시할 수 있도록 ``.obj`` 모델 형식을 활용하도록 코드를 수정하겠습니다.
+
+``lib.rs`` 파일이 점점 복잡해지고 있습니다. 모델 로딩 관련 코드를 따로 관리할 수 있도록 ``model.rs`` 파일을 새로 만들겠습니다.
+
+[source,rust]
+----
+// model.rs
+pub trait Vertex {
+    fn desc() -> wgpu::VertexBufferLayout<'static>;
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct ModelVertex {
+    pub position: [f32; 3],
+    pub tex_coords: [f32; 2],
+    pub normal: [f32; 3],
+}
+
+impl Vertex for ModelVertex {
+    fn desc() -> wgpu::VertexBufferLayout<'static> {
+        todo!();
+    }
+}
+----
+
+여기서 몇 가지 눈에 띄는 변화가 있습니다. 기존 ``lib.rs``에서는 ``Vertex``가 구조체였지만, 여기서는 트레이트(trait)로 정의했습니다. 모델 정점, UI 정점, 인스턴스 데이터 등 여러 종류의 정점 타입이 존재할 수 있기 때문입니다. ``Vertex``를 트레이트로 추상화해 두면 ``VertexBufferLayout`` 생성 코드를 일반화하여 ``RenderPipeline``을 더 깔끔하게 구성할 수 있습니다.
+
+또한 ``ModelVertex``에 ``normal`` 필드가 추가되었습니다. 이 필드는 조명을 다룰 때까지는 사용하지 않지만, 미리 구조체에 포함해 두겠습니다.
+
+이제 ``VertexBufferLayout``을 정의합니다.
+
+[source,rust]
+----
+impl Vertex for ModelVertex {
+    fn desc() -> wgpu::VertexBufferLayout<'static> {
+        use std::mem;
+        wgpu::VertexBufferLayout {
+            array_stride: mem::size_of::<ModelVertex>() as wgpu::BufferAddress,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    shader_location: 0,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: mem::size_of::<[f32; 3]>() as wgpu::BufferAddress,
+                    shader_location: 1,
+                    format: wgpu::VertexFormat::Float32x2,
+                },
+                wgpu::VertexAttribute {
+                    offset: mem::size_of::<[f32; 5]>() as wgpu::BufferAddress,
+                    shader_location: 2,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+            ],
+        }
+    }
+}
+----
+
+기존 ``VertexBufferLayout``과 거의 동일하지만, ``normal``을 위한 ``VertexAttribute``가 하나 추가되었습니다. 이제 ``lib.rs``에 있던 기존 ``Vertex`` 구조체는 필요 없으므로 삭제하고, ``RenderPipeline``에서 ``model`` 모듈의 새 ``Vertex``를 사용하도록 변경합니다.
+
+직접 만들었던 ``vertex_buffer``, ``index_buffer``, ``num_indices``도 함께 제거하겠습니다.
+
+[source,rust]
+----
+let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    // ...
+    vertex: wgpu::VertexState {
+        // ...
+        buffers: &[Some(model::ModelVertex::desc()), Some(InstanceRaw::desc())],
+    },
+    // ...
+});
+----
+
+``desc`` 메서드는 ``Vertex`` 트레이트에 구현되어 있으므로, 이를 호출하려면 해당 트레이트를 임포트해야 합니다. 파일 상단의 다른 임포트 구문과 함께 다음 줄을 추가합니다.
+
+[source,rust]
+----
+use model::Vertex;
+----
+
+이제 렌더링할 모델 파일이 필요합니다. 이미 준비된 모델이 있다면 그것을 사용해도 좋지만, 예제용 모델과 모든 텍스처가 담긴 https://github.com/sotrh/learn-wgpu/blob/master/code/beginner/tutorial9-models/res/cube.zip[zip 파일]을 제공하고 있습니다. 압축을 풀어 기존 ``src`` 폴더와 같은 위치에 ``res`` 폴더를 만들고 그 안에 모델 파일들을 배치하겠습니다.
+
+=== res 폴더의 파일 접근하기
+
+Cargo가 프로그램을 빌드하고 실행할 때는 현재 작업 디렉터리(current working directory)를 설정하며, 보통 프로젝트 루트의 ``Cargo.toml``이 있는 폴더가 됩니다. 하지만 프로젝트 구조에 따라 ``res`` 폴더의 상대 경로는 달라질 수 있습니다. 예를 들어 원문 저장소의 예제 코드는 ``code/beginner/tutorial9-models/res/`` 경로에 있습니다. 이 경로 뒤에 ``cube.obj``를 붙여 불러올 수도 있지만, 프로젝트 구조가 바뀌면 코드가 깨지게 됩니다.
+
+이 문제를 해결하기 위해 빌드 스크립트를 작성하여 Cargo가 실행 파일을 생성하는 위치로 ``res`` 폴더를 복사하고, 그 위치에서 파일을 참조하도록 만들겠습니다. ``build.rs`` 파일을 생성하고 다음 코드를 작성합니다.
+
+[source,rust]
+----
+use anyhow::*;
+use fs_extra::copy_items;
+use fs_extra::dir::CopyOptions;
+use std::env;
+
+fn main() -> Result<()> {
+    // /res/ 내부에 변경 사항이 생기면 Cargo가 이 스크립트를 다시 실행하도록 지시합니다.
+    println!("cargo:rerun-if-changed=res/*");
+
+    let out_dir = env::var("OUT_DIR")?;
+    let mut copy_options = CopyOptions::new();
+    copy_options.overwrite = true;
+    let mut paths_to_copy = Vec::new();
+    paths_to_copy.push("res/");
+    copy_items(&paths_to_copy, out_dir, &copy_options)?;
+
+    Ok(())
+}
+----
+
+[NOTE]
+====
+``build.rs``는 반드시 ``Cargo.toml``과 같은 폴더에 두어야 합니다. 그렇지 않으면 크레이트를 빌드할 때 Cargo가 이 스크립트를 실행하지 않습니다.
+====
+
+[NOTE]
+====
+``OUT_DIR``은 Cargo가 애플리케이션의 빌드 산출물을 저장하는 경로를 지정하기 위해 사용하는 환경 변수입니다.
+====
+
+이 빌드 스크립트가 정상 동작하려면 ``Cargo.toml``의 ``[dependencies]`` 블록 아래에 다음 내용을 추가해야 합니다.
+
+[source,toml]
+----
+[build-dependencies]
+anyhow = "1.0"
+fs_extra = "1.2"
+glob = "0.3"
+----
+
+=== WASM에서 파일 접근하기
+
+WebAssembly(WASM) 환경에서는 보안 설계상 사용자의 파일 시스템에 직접 접근할 수 없습니다. 대신 웹 서버를 통해 리소스 파일을 제공하고, 코드에서는 HTTP 요청으로 해당 파일을 불러와야 합니다. 이를 간편하게 처리하기 위해 ``resources.rs`` 파일을 새로 만들고, 텍스트 파일과 바이너리 파일을 각각 불러오는 두 함수를 작성하겠습니다.
+
+[source,rust]
+----
+use std::io::{BufReader, Cursor};
+
+use wgpu::util::DeviceExt;
+
+use crate::{model, texture};
+
+#[cfg(target_arch = "wasm32")]
+fn format_url(file_name: &str) -> reqwest::Url {
+    let window = web_sys::window().unwrap();
+    let location = window.location();
+    let mut origin = location.origin().unwrap();
+    if !origin.ends_with("learn-wgpu") {
+        origin = format!("{}/learn-wgpu", origin);
+    }
+    let base = reqwest::Url::parse(&format!("{}/", origin,)).unwrap();
+    base.join(file_name).unwrap()
+}
+
+pub async fn load_string(file_name: &str) -> anyhow::Result<String> {
+    #[cfg(target_arch = "wasm32")]
+    let txt = {
+        let url = format_url(file_name);
+        reqwest::get(url).await?.text().await?
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let txt = {
+        let path = std::path::Path::new(env!("OUT_DIR"))
+            .join("res")
+            .join(file_name);
+        std::fs::read_to_string(path)?
+    };
+
+    Ok(txt)
+}
+
+pub async fn load_binary(file_name: &str) -> anyhow::Result<Vec<u8>> {
+    #[cfg(target_arch = "wasm32")]
+    let data = {
+        let url = format_url(file_name);
+        reqwest::get(url).await?.bytes().await?.to_vec()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let data = {
+        let path = std::path::Path::new(env!("OUT_DIR"))
+            .join("res")
+            .join(file_name);
+        std::fs::read(path)?
+    };
+
+    Ok(data)
+}
+----
+
+[NOTE]
+====
+데스크톱 환경에서는 ``OUT_DIR``을 통해 복사된 ``res`` 폴더에 접근합니다.
+====
+
+WASM 환경에서 HTTP 요청을 처리하기 위해 https://docs.rs/reqwest[reqwest] 크레이트를 사용합니다. ``Cargo.toml``에 다음 의존성을 추가합니다.
+
+[source,toml]
+----
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# 기타 의존성
+reqwest = { version = "0.11" }
+----
+
+또한 ``web-sys``의 피처 목록에 ``Location``을 추가해야 합니다.
+
+[source,toml]
+----
+web-sys = { version = "0.3", features = [
+    "Document",
+    "Window",
+    "Element",
+    "Location",
+]}
+----
+
+``lib.rs``에 ``resources`` 모듈을 선언하는 것도 잊지 마세요.
+
+[source,rust]
+----
+mod resources;
+----
+
+=== TOBJ로 모델 불러오기
+
+모델 파일을 파싱하기 위해 https://docs.rs/tobj/3.0/tobj/[tobj] 라이브러리를 사용하겠습니다. ``Cargo.toml``에 다음을 추가합니다.
+
+[source,toml]
+----
+[dependencies]
+# 기타 의존성...
+tobj = { version = "3.2", default-features = false, features = ["async"]}
+----
+
+모델을 불러오기 전에 먼저 불러온 데이터를 담을 구조체를 정의해야 합니다.
+
+[source,rust]
+----
+// model.rs
+pub struct Model {
+    pub meshes: Vec<Mesh>,
+    pub materials: Vec<Material>,
+}
+----
+
+``Model`` 구조체가 ``meshes``와 ``materials``를 ``Vec``으로 보관하는 점에 주목하세요. 하나의 ``.obj`` 파일 안에 여러 개의 메시(mesh)와 머티리얼(material)이 포함될 수 있기 때문입니다. 이제 ``Mesh``와 ``Material`` 구조체도 정의하겠습니다.
+
+[source,rust]
+----
+pub struct Material {
+    pub name: String,
+    pub diffuse_texture: texture::Texture,
+    pub bind_group: wgpu::BindGroup,
+}
+
+pub struct Mesh {
+    pub name: String,
+    pub vertex_buffer: wgpu::Buffer,
+    pub index_buffer: wgpu::Buffer,
+    pub num_elements: u32,
+    pub material: usize,
+}
+----
+
+``Material`` 구조체는 매우 단순합니다. 이름과 텍스처 하나, 그리고 바인드 그룹을 가집니다. 사실 예제 큐브 모델에는 텍스처가 두 개 포함되어 있지만, 나머지 하나는 노멀 맵(normal map)이며 이는 이후 장(노멀 매핑)에서 다루겠습니다. ``name`` 필드는 주로 디버깅 용도로 사용합니다.
+
+텍스처 이야기가 나온 김에, ``resources.rs``에 ``Texture``를 불러오는 함수를 추가하겠습니다.
+
+[source,rust]
+----
+pub async fn load_texture(
+    file_name: &str,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> anyhow::Result<texture::Texture> {
+    let data = load_binary(file_name).await?;
+    texture::Texture::from_bytes(device, queue, &data, file_name)
+}
+----
+
+``load_texture`` 함수는 모델에 연결된 텍스처를 동적으로 불러올 때 매우 유용합니다. ``include_bytes!`` 매크로는 컴파일 시점에 파일 이름을 알고 있어야 하지만, 모델 파일 내부에서 참조하는 텍스처 이름은 런타임에 파싱해 봐야 알 수 있기 때문입니다.
+
+``Mesh``는 정점 버퍼, 인덱스 버퍼, 그리고 메시의 인덱스 개수를 보관합니다. ``material`` 필드는 ``usize`` 타입으로, 렌더링할 때 ``materials`` 벡터의 인덱스로 사용됩니다.
+
+준비가 모두 끝났으므로 이제 실제로 모델을 불러오는 ``load_model`` 함수를 작성하겠습니다.
+
+[source,rust]
+----
+pub async fn load_model(
+    file_name: &str,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+) -> anyhow::Result<model::Model> {
+    let obj_text = load_string(file_name).await?;
+    let obj_cursor = Cursor::new(obj_text);
+    let mut obj_reader = BufReader::new(obj_cursor);
+
+    let (models, obj_materials) = tobj::load_obj_buf_async(
+        &mut obj_reader,
+        &tobj::LoadOptions {
+            triangulate: true,
+            single_index: true,
+            ..Default::default()
+        },
+        |p| async move {
+            let mat_text = load_string(&p).await.unwrap();
+            tobj::load_mtl_buf(&mut BufReader::new(Cursor::new(mat_text)))
+        },
+    )
+    .await?;
+
+    let mut materials = Vec::new();
+    for m in obj_materials? {
+        let diffuse_texture = load_texture(&m.diffuse_texture, device, queue).await?;
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&diffuse_texture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&diffuse_texture.sampler),
+                },
+            ],
+            label: None,
+        });
+
+        materials.push(model::Material {
+            name: m.name,
+            diffuse_texture,
+            bind_group,
+        })
+    }
+
+    let meshes = models
+        .into_iter()
+        .map(|m| {
+            let coords = m
+                .mesh
+                .positions
+                .chunks_exact(3)
+                .zip(m.mesh.normals.chunks_exact(3))
+                .zip(m.mesh.texcoords.chunks_exact(2));
+            let vertices = coords
+                .map(|((position, normals), texcoords)| model::ModelVertex {
+                    position: [position[0], position[1], position[2]],
+                    tex_coords: [texcoords[0], 1.0 - texcoords[1]],
+                    normal: if normals.is_empty() {
+                        [0.0, 0.0, 0.0]
+                    } else {
+                        [normals[0], normals[1], normals[2]]
+                    },
+                })
+                .collect::<Vec<_>>();
+
+
+            let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&format!("{:?} Vertex Buffer", file_name)),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&format!("{:?} Index Buffer", file_name)),
+                contents: bytemuck::cast_slice(&m.mesh.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+
+            model::Mesh {
+                name: file_name.to_string(),
+                vertex_buffer,
+                index_buffer,
+                num_elements: m.mesh.indices.len() as u32,
+                material: m.mesh.material_id.unwrap_or(0),
+            }
+        })
+        .collect::<Vec<_>>();
+
+    Ok(model::Model { meshes, materials })
+}
+----
+
+=== 메시 렌더링하기
+
+모델 전체를 그리기 전에 먼저 개별 메시를 그릴 수 있어야 합니다. ``DrawModel``이라는 트레이트를 정의하고 ``RenderPass``에 구현하겠습니다.
+
+[source,rust]
+----
+// model.rs
+pub trait DrawModel<'a> {
+    fn draw_mesh(&mut self, mesh: &'a Mesh);
+    fn draw_mesh_instanced(
+        &mut self,
+        mesh: &'a Mesh,
+        instances: Range<u32>,
+    );
+}
+impl<'a, 'b> DrawModel<'b> for wgpu::RenderPass<'a>
+where
+    'b: 'a,
+{
+    fn draw_mesh(&mut self, mesh: &'b Mesh) {
+        self.draw_mesh_instanced(mesh, 0..1);
+    }
+
+    fn draw_mesh_instanced(
+        &mut self,
+        mesh: &'b Mesh,
+        instances: Range<u32>,
+    ){
+        self.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        self.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        self.draw_indexed(0..mesh.num_elements, 0, instances);
+    }
+}
+----
+
+이 메서드들을 ``impl Model`` 안에 둘 수도 있었지만, 렌더링 작업은 본래 ``RenderPass``의 역할이므로 ``RenderPass``에 트레이트로 구현하는 편이 더 자연스럽습니다. 다만 렌더링하는 코드에서 ``DrawModel`` 트레이트를 임포트해 주어야 합니다.
+
+앞서 ``vertex_buffer`` 등을 제거하면서 해당 버퍼들의 ``render_pass`` 설정 코드도 함께 제거했습니다. 이제 다음과 같이 새 메시를 그리도록 변경합니다.
+
+[source,rust]
+----
+// lib.rs
+render_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+render_pass.set_pipeline(&self.render_pipeline);
+render_pass.set_bind_group(0, &self.diffuse_bind_group, &[]);
+render_pass.set_bind_group(1, &self.camera_bind_group, &[]);
+
+use model::DrawModel;
+render_pass.draw_mesh_instanced(&self.obj_model.meshes[0], 0..self.instances.len() as u32);
+----
+
+그 전에 ``State::new()``에서 모델을 불러와 ``State``에 저장해야 합니다.
+
+[source,rust]
+----
+let obj_model =
+    resources::load_model("cube.obj", &device, &queue, &texture_bind_group_layout)
+        .await
+        .unwrap();
+----
+
+새로 불러온 큐브 모델은 이전의 오각형 모델보다 크기가 조금 더 크므로, 인스턴스 간격을 적절히 넓혀 주겠습니다.
+
+[source,rust]
+----
+const SPACE_BETWEEN: f32 = 3.0;
+let instances = (0..NUM_INSTANCES_PER_ROW).flat_map(|z| {
+    (0..NUM_INSTANCES_PER_ROW).map(move |x| {
+        let x = SPACE_BETWEEN * (x as f32 - NUM_INSTANCES_PER_ROW as f32 / 2.0);
+        let z = SPACE_BETWEEN * (z as f32 - NUM_INSTANCES_PER_ROW as f32 / 2.0);
+
+        let position = cgmath::Vector3 { x, y: 0.0, z };
+
+        let rotation = if position.is_zero() {
+            cgmath::Quaternion::from_axis_angle(cgmath::Vector3::unit_z(), cgmath::Deg(0.0))
+        } else {
+            cgmath::Quaternion::from_axis_angle(position.normalize(), cgmath::Deg(45.0))
+        };
+
+        Instance {
+            position, rotation,
+        }
+    })
+}).collect::<Vec<_>>();
+----
+
+여기까지 작성하고 실행하면 다음과 같은 화면을 볼 수 있습니다.
+
+[[fig-t09-cubes]]
+.기존 나무 텍스처가 입혀진 채 렌더링된 큐브 모델들
+image::t09-cubes.png[기존 나무 텍스처가 적용된 큐브 인스턴스들]
+
+=== 올바른 텍스처 적용하기
+
+``.obj`` 모델에 포함된 텍스처 파일을 확인해 보면 현재 화면에 그려진 텍스처와 일치하지 않는다는 것을 알 수 있습니다. 우리가 기대하는 텍스처는 다음과 같은 벽돌 모양입니다.
+
+[[fig-t09-cube-diffuse]]
+.큐브 모델의 디퓨즈(diffuse) 텍스처
+image::t09-cube-diffuse.jpg[큐브 모델의 디퓨즈 텍스처]
+
+그런데 화면에는 여전히 예전의 행복한 나무 텍스처가 보이고 있습니다.
+
+이유는 아주 단순합니다. 모델의 텍스처와 바인드 그룹을 생성해 두기는 했지만, ``RenderPass``에 아직 전달하지 않고 기존의 ``diffuse_bind_group``을 그대로 쓰고 있기 때문입니다. 이를 고치려면 머티리얼이 가지고 있는 바인드 그룹, 즉 ``Material`` 구조체의 ``bind_group`` 필드를 사용해야 합니다.
+
+``DrawModel`` 트레이트에 머티리얼과 카메라 바인드 그룹 매개변수를 추가하겠습니다.
+
+[source,rust]
+----
+pub trait DrawModel<'a> {
+    fn draw_mesh(&mut self, mesh: &'a Mesh, material: &'a Material, camera_bind_group: &'a wgpu::BindGroup);
+    fn draw_mesh_instanced(
+        &mut self,
+        mesh: &'a Mesh,
+        material: &'a Material,
+        instances: Range<u32>,
+        camera_bind_group: &'a wgpu::BindGroup,
+    );
+
+}
+
+impl<'a, 'b> DrawModel<'b> for wgpu::RenderPass<'a>
+where
+    'b: 'a,
+{
+    fn draw_mesh(&mut self, mesh: &'b Mesh, material: &'b Material, camera_bind_group: &'b wgpu::BindGroup) {
+        self.draw_mesh_instanced(mesh, material, 0..1, camera_bind_group);
+    }
+
+    fn draw_mesh_instanced(
+        &mut self,
+        mesh: &'b Mesh,
+        material: &'b Material,
+        instances: Range<u32>,
+        camera_bind_group: &'b wgpu::BindGroup,
+    ) {
+        self.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        self.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        self.set_bind_group(0, &material.bind_group, &[]);
+        self.set_bind_group(1, camera_bind_group, &[]);
+        self.draw_indexed(0..mesh.num_elements, 0, instances);
+    }
+}
+----
+
+이에 맞추어 렌더링 코드도 수정합니다.
+
+[source,rust]
+----
+render_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+
+render_pass.set_pipeline(&self.render_pipeline);
+
+let mesh = &self.obj_model.meshes[0];
+let material = &self.obj_model.materials[mesh.material];
+render_pass.draw_mesh_instanced(mesh, material, 0..self.instances.len() as u32, &self.camera_bind_group);
+----
+
+이제 프로그램을 실행하면 큐브에 올바른 텍스처가 입혀진 모습을 확인할 수 있습니다.
+
+[[fig-t09-cubes-correct]]
+.모델의 머티리얼 바인드 그룹을 적용해 올바른 텍스처로 렌더링된 큐브들
+image::t09-cubes-correct.png[올바른 디퓨즈 텍스처가 적용된 큐브 인스턴스들]
+
+=== 모델 전체 렌더링하기
+
+현재는 첫 번째 메시와 그 머티리얼을 직접 지정해서 그리고 있습니다. 특정 메시에 다른 머티리얼을 덮어씌워 그리고 싶을 때는 이 방식도 유용하지만, 모델에 여러 개의 메시가 포함되어 있다면 나머지 부분은 그려지지 않습니다. 이제 ``DrawModel``에 모델의 모든 메시를 각자의 머티리얼과 함께 그리는 메서드를 추가하겠습니다.
+
+[source,rust]
+----
+pub trait DrawModel<'a> {
+    // ...
+    fn draw_model(&mut self, model: &'a Model, camera_bind_group: &'a wgpu::BindGroup);
+    fn draw_model_instanced(
+        &mut self,
+        model: &'a Model,
+        instances: Range<u32>,
+        camera_bind_group: &'a wgpu::BindGroup,
+    );
+}
+
+impl<'a, 'b> DrawModel<'b> for wgpu::RenderPass<'a>
+where
+    'b: 'a, {
+    // ...
+    fn draw_model(&mut self, model: &'b Model, camera_bind_group: &'b wgpu::BindGroup) {
+        self.draw_model_instanced(model, 0..1, camera_bind_group);
+    }
+
+    fn draw_model_instanced(
+        &mut self,
+        model: &'b Model,
+        instances: Range<u32>,
+        camera_bind_group: &'b wgpu::BindGroup,
+    ) {
+        for mesh in &model.meshes {
+            let material = &model.materials[mesh.material];
+            self.draw_mesh_instanced(mesh, material, instances.clone(), camera_bind_group);
+        }
+    }
+}
+----
+
+``lib.rs``의 렌더링 코드도 훨씬 간결해집니다.
+
+[source,rust]
+----
+render_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+render_pass.set_pipeline(&self.render_pipeline);
+render_pass.draw_model_instanced(&self.obj_model, 0..self.instances.len() as u32, &self.camera_bind_group);
+----

@@ -1,0 +1,960 @@
+ifndef::imagesdir[:imagesdir: images]
+ifndef::stem[:stem: latexmath]
+ifndef::xrefstyle[:xrefstyle: short]
+
+[[ch-10-working-with-lights]]
+== 조명 다루기
+
+카메라 덕분에 장면이 3D라는 것은 알 수 있지만, 여전히 어딘가 평면적으로 보입니다. 모델이 어느 방향을 바라보든 항상 똑같은 색으로 그려지기 때문입니다. 이를 해결하려면 장면에 **조명(lighting)**을 추가해야 합니다.
+
+현실 세계에서는 광원이 방출한 광자(photon)가 사방으로 튕겨 다니다가 우리 눈에 들어옵니다. 우리가 보는 색상은 빛의 원래 색상에서 여러 표면에 반사되며 잃어버린 에너지를 뺀 나머지입니다.
+
+컴퓨터 그래픽스에서 개별 광자를 하나하나 시뮬레이션하는 것은 터무니없이 비싼 연산입니다. 100와트 전구 하나만 해도 **초당** 약 latexmath:[3.27 \times 10^{20}]개의 광자를 방출합니다. 태양은 어떨지 상상해 보세요! 이 문제를 우회하기 위해 우리는 수학적 근사를 사용합니다.
+
+대표적인 두 가지 접근법을 살펴보겠습니다.
+
+=== 레이/패스 트레이싱(Ray/Path Tracing)
+
+레이/패스 트레이싱은 **고급** 주제이므로 여기서는 깊이 다루지 않겠습니다. 다만 현실의 빛이 동작하는 방식에 가장 가까운 모델이기 때문에 짚고 넘어가야 합니다. 관심이 있다면 추후 레이 트레이싱 관련 자료를 통해 더 깊이 살펴보시기 바랍니다.
+
+=== 블린-퐁 모델(The Blinn-Phong Model)
+
+레이/패스 트레이싱은 대부분의 실시간 애플리케이션에서 계산 비용이 너무 크기 때문에(물론 점차 바뀌고 있기는 합니다), 물리적 정확도는 다소 떨어지더라도 훨씬 효율적인 https://en.wikipedia.org/wiki/Phong_shading[퐁 반사 모델(Phong reflection model)] 기반의 기법이 널리 쓰입니다. 이 모델은 조명 계산을 주변광(ambient), 확산광(diffuse), 반사광(specular)의 세 부분으로 나눕니다. 여기서는 반사광 계산을 조금 더 빠르게 근사한 https://en.wikipedia.org/wiki/Blinn%E2%80%93Phong_reflection_model[블린-퐁 모델(Blinn-Phong model)]을 배워 보겠습니다.
+
+본격적인 계산에 들어가기 전에 먼저 장면에 광원을 하나 추가해야 합니다.
+
+[source,rust]
+----
+// lib.rs
+#[repr(C)]
+#[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct LightUniform {
+    position: [f32; 3],
+    // 유니폼은 16바이트(float 4개) 정렬을 요구하므로 패딩 필드가 필요합니다.
+    _padding: u32,
+    color: [f32; 3],
+    // 유니폼은 16바이트(float 4개) 정렬을 요구하므로 패딩 필드가 필요합니다.
+    _padding2: u32,
+}
+----
+
+``LightUniform``은 공간상의 색상을 가진 한 점을 나타냅니다. 여기서는 순수한 백색광을 사용하겠지만, 다양한 색상의 빛을 표현할 수 있도록 색상 필드를 포함해 두는 것이 좋습니다.
+
+[NOTE]
+====
+WGSL 구조체 정렬의 기본 원칙은 필드 정렬(alignment)이 항상 2의 거듭제곱이라는 점입니다. 예를 들어 ``vec3``는 float 3개로 크기가 12바이트이지만, 정렬은 다음 2의 거듭제곱인 16바이트로 올라갑니다. 따라서 Rust 쪽에서 구조체 메모리 레이아웃을 설계할 때 각별히 주의해야 합니다.
+
+일부 개발자는 정렬 문제를 피하기 위해 ``vec3`` 대신 ``vec4``를 사용하기도 합니다. 정렬 규칙에 대한 자세한 내용은 https://www.w3.org/TR/WGSL/#alignment-and-size[WGSL 명세]를 참고하세요.
+====
+
+이제 광원 데이터를 저장할 유니폼 버퍼를 생성합니다.
+
+[source,rust]
+----
+let light_uniform = LightUniform {
+    position: [2.0, 2.0, 2.0],
+    _padding: 0,
+    color: [1.0, 1.0, 1.0],
+    _padding2: 0,
+};
+
+// 광원의 위치를 매 프레임 갱신할 것이므로 COPY_DST를 지정합니다.
+let light_buffer = device.create_buffer_init(
+    &wgpu::util::BufferInitDescriptor {
+        label: Some("Light VB"),
+        contents: bytemuck::cast_slice(&[light_uniform]),
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    }
+);
+----
+
+``light_uniform``과 ``light_buffer``를 ``State``에 추가하는 것을 잊지 마세요. 이어서 광원용 바인드 그룹 레이아웃과 바인드 그룹을 생성합니다.
+
+[source,rust]
+----
+let light_bind_group_layout =
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+        label: None,
+    });
+
+let light_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    layout: &light_bind_group_layout,
+    entries: &[wgpu::BindGroupEntry {
+        binding: 0,
+        resource: light_buffer.as_entire_binding(),
+    }],
+    label: None,
+});
+----
+
+이들도 ``State``에 추가하고 ``render_pipeline_layout``을 갱신합니다.
+
+[source,rust]
+----
+let render_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    bind_group_layouts: &[
+        Some(&texture_bind_group_layout), 
+        Some(&camera_bind_group_layout),
+        Some(&light_bind_group_layout),
+    ],
+});
+----
+
+여러 각도에서 빛이 비추는 모습을 확인할 수 있도록 ``update()`` 메서드에서 광원의 위치를 회전시키겠습니다.
+
+[source,rust]
+----
+// 광원 위치 갱신
+let old_position: cgmath::Vector3<_> = self.light_uniform.position.into();
+self.light_uniform.position =
+    (cgmath::Quaternion::from_axis_angle((0.0, 1.0, 0.0).into(), cgmath::Deg(1.0))
+        * old_position)
+        .into();
+self.queue.write_buffer(&self.light_buffer, 0, bytemuck::cast_slice(&[self.light_uniform]));
+----
+
+이렇게 하면 광원이 매 프레임 원점 주위를 1도씩 공전합니다.
+
+=== 광원 시각화하기
+
+디버깅을 위해 광원이 실제로 어디에 있는지 화면에 표시해 두면 조명이 올바르게 작동하는지 확인하기 훨씬 수월합니다. 기존 렌더 파이프라인을 재활용해 광원을 그릴 수도 있지만 코드가 복잡해지기 쉽습니다. 대신 렌더 파이프라인 생성 코드를 ``create_render_pipeline()``이라는 별도 함수로 추출하겠습니다.
+
+[source,rust]
+----
+fn create_render_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    color_format: wgpu::TextureFormat,
+    depth_format: Option<wgpu::TextureFormat>,
+    vertex_layouts: &[Option<wgpu::VertexBufferLayout>],
+    shader: wgpu::ShaderModuleDescriptor,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(shader);
+
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Render Pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: vertex_layouts,
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState {
+                    alpha: wgpu::BlendComponent::REPLACE,
+                    color: wgpu::BlendComponent::REPLACE,
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: Some(wgpu::Face::Back),
+            // Fill 이외의 값을 사용하려면 Features::NON_FILL_POLYGON_MODE가 필요합니다.
+            polygon_mode: wgpu::PolygonMode::Fill,
+            // Features::DEPTH_CLIP_CONTROL이 필요합니다.
+            unclipped_depth: false,
+            // Features::CONSERVATIVE_RASTERIZATION이 필요합니다.
+            conservative: false,
+        },
+        depth_stencil: depth_format.map(|format| wgpu::DepthStencilState {
+            format,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: 1,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview_mask: None,
+    })
+}
+----
+
+``State::new()``에서도 이 함수를 호출하도록 수정합니다.
+
+[source,rust]
+----
+let render_pipeline = {
+    let shader = wgpu::ShaderModuleDescriptor {
+        label: Some("Normal Shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+    };
+    create_render_pipeline(
+        &device,
+        &render_pipeline_layout,
+        config.format,
+        Some(texture::Texture::DEPTH_FORMAT),
+        &[Some(model::ModelVertex::desc()), Some(InstanceRaw::desc())],
+        shader,
+    )
+};
+----
+
+``model::DrawModel`` 트레이트도 ``light_bind_group``을 받아 바인딩하도록 수정해야 합니다.
+
+[source,rust]
+----
+// model.rs
+pub trait DrawModel<'a> {
+    fn draw_mesh(
+        &mut self,
+        mesh: &'a Mesh,
+        material: &'a Material,
+        camera_bind_group: &'a wgpu::BindGroup,
+        light_bind_group: &'a wgpu::BindGroup,
+    );
+    fn draw_mesh_instanced(
+        &mut self,
+        mesh: &'a Mesh,
+        material: &'a Material,
+        instances: Range<u32>,
+        camera_bind_group: &'a wgpu::BindGroup,
+        light_bind_group: &'a wgpu::BindGroup,
+    );
+
+    fn draw_model(
+        &mut self,
+        model: &'a Model,
+        camera_bind_group: &'a wgpu::BindGroup,
+        light_bind_group: &'a wgpu::BindGroup,
+    );
+    fn draw_model_instanced(
+        &mut self,
+        model: &'a Model,
+        instances: Range<u32>,
+        camera_bind_group: &'a wgpu::BindGroup,
+        light_bind_group: &'a wgpu::BindGroup,
+    );
+}
+
+impl<'a, 'b> DrawModel<'b> for wgpu::RenderPass<'a>
+where
+    'b: 'a,
+{
+    fn draw_mesh(
+        &mut self,
+        mesh: &'b Mesh,
+        material: &'b Material,
+        camera_bind_group: &'b wgpu::BindGroup,
+        light_bind_group: &'b wgpu::BindGroup,
+    ) {
+        self.draw_mesh_instanced(mesh, material, 0..1, camera_bind_group, light_bind_group);
+    }
+
+    fn draw_mesh_instanced(
+        &mut self,
+        mesh: &'b Mesh,
+        material: &'b Material,
+        instances: Range<u32>,
+        camera_bind_group: &'b wgpu::BindGroup,
+        light_bind_group: &'b wgpu::BindGroup,
+    ) {
+        self.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        self.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        self.set_bind_group(0, &material.bind_group, &[]);
+        self.set_bind_group(1, camera_bind_group, &[]);
+        self.set_bind_group(2, light_bind_group, &[]);
+        self.draw_indexed(0..mesh.num_elements, 0, instances);
+    }
+
+    fn draw_model(
+        &mut self,
+        model: &'b Model,
+        camera_bind_group: &'b wgpu::BindGroup,
+        light_bind_group: &'b wgpu::BindGroup,
+    ) {
+        self.draw_model_instanced(model, 0..1, camera_bind_group, light_bind_group);
+    }
+
+    fn draw_model_instanced(
+        &mut self,
+        model: &'b Model,
+        instances: Range<u32>,
+        camera_bind_group: &'b wgpu::BindGroup,
+        light_bind_group: &'b wgpu::BindGroup,
+    ) {
+        for mesh in &model.meshes {
+            let material = &model.materials[mesh.material];
+            self.draw_mesh_instanced(mesh, material, instances.clone(), camera_bind_group, light_bind_group);
+        }
+    }
+}
+----
+
+이제 광원 전용 렌더 파이프라인을 하나 더 생성할 수 있습니다.
+
+[source,rust]
+----
+// lib.rs
+let light_render_pipeline = {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Light Pipeline Layout"),
+        bind_group_layouts: &[Some(&camera_bind_group_layout), Some(&light_bind_group_layout)],
+        immediate_size: 0,
+    });
+    let shader = wgpu::ShaderModuleDescriptor {
+        label: Some("Light Shader"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("light.wgsl").into()),
+    };
+    create_render_pipeline(
+        &device,
+        &layout,
+        config.format,
+        Some(texture::Texture::DEPTH_FORMAT),
+        &[Some(model::ModelVertex::desc())],
+        shader,
+    )
+};
+----
+
+``light_render_pipeline``은 일반 ``render_pipeline``이 사용하는 리소스(주로 텍스처)가 필요하지 않으므로 별도의 파이프라인 레이아웃을 만들어 주었습니다.
+
+이제 광원을 그릴 셰이더 파일 ``light.wgsl``을 작성합니다.
+
+[source,wgsl]
+----
+// light.wgsl
+// 정점 셰이더
+
+struct Camera {
+    view_proj: mat4x4<f32>,
+}
+@group(0) @binding(0)
+var<uniform> camera: Camera;
+
+struct Light {
+    position: vec3<f32>,
+    color: vec3<f32>,
+}
+@group(1) @binding(0)
+var<uniform> light: Light;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) color: vec3<f32>,
+};
+
+@vertex
+fn vs_main(
+    model: VertexInput,
+) -> VertexOutput {
+    let scale = 0.25;
+    var out: VertexOutput;
+    out.clip_position = camera.view_proj * vec4<f32>(model.position * scale + light.position, 1.0);
+    out.color = light.color;
+    return out;
+}
+
+// 프래그먼트 셰이더
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.color, 1.0);
+}
+----
+
+광원 그리기 코드를 ``render()``에 직접 작성할 수도 있지만, 앞서 만든 패턴과의 일관성을 위해 ``DrawLight`` 트레이트를 새로 정의하겠습니다.
+
+[source,rust]
+----
+// model.rs
+pub trait DrawLight<'a> {
+    fn draw_light_mesh(
+        &mut self,
+        mesh: &'a Mesh,
+        camera_bind_group: &'a wgpu::BindGroup,
+        light_bind_group: &'a wgpu::BindGroup,
+    );
+    fn draw_light_mesh_instanced(
+        &mut self,
+        mesh: &'a Mesh,
+        instances: Range<u32>,
+        camera_bind_group: &'a wgpu::BindGroup,
+        light_bind_group: &'a wgpu::BindGroup,
+    );
+
+    fn draw_light_model(
+        &mut self,
+        model: &'a Model,
+        camera_bind_group: &'a wgpu::BindGroup,
+        light_bind_group: &'a wgpu::BindGroup,
+    );
+    fn draw_light_model_instanced(
+        &mut self,
+        model: &'a Model,
+        instances: Range<u32>,
+        camera_bind_group: &'a wgpu::BindGroup,
+        light_bind_group: &'a wgpu::BindGroup,
+    );
+}
+
+impl<'a, 'b> DrawLight<'b> for wgpu::RenderPass<'a>
+where
+    'b: 'a,
+{
+    fn draw_light_mesh(
+        &mut self,
+        mesh: &'b Mesh,
+        camera_bind_group: &'b wgpu::BindGroup,
+        light_bind_group: &'b wgpu::BindGroup,
+    ) {
+        self.draw_light_mesh_instanced(mesh, 0..1, camera_bind_group, light_bind_group);
+    }
+
+    fn draw_light_mesh_instanced(
+        &mut self,
+        mesh: &'b Mesh,
+        instances: Range<u32>,
+        camera_bind_group: &'b wgpu::BindGroup,
+        light_bind_group: &'b wgpu::BindGroup,
+    ) {
+        self.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+        self.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        self.set_bind_group(0, camera_bind_group, &[]);
+        self.set_bind_group(1, light_bind_group, &[]);
+        self.draw_indexed(0..mesh.num_elements, 0, instances);
+    }
+
+    fn draw_light_model(
+        &mut self,
+        model: &'b Model,
+        camera_bind_group: &'b wgpu::BindGroup,
+        light_bind_group: &'b wgpu::BindGroup,
+    ) {
+        self.draw_light_model_instanced(model, 0..1, camera_bind_group, light_bind_group);
+    }
+    fn draw_light_model_instanced(
+        &mut self,
+        model: &'b Model,
+        instances: Range<u32>,
+        camera_bind_group: &'b wgpu::BindGroup,
+        light_bind_group: &'b wgpu::BindGroup,
+    ) {
+        for mesh in &model.meshes {
+            self.draw_light_mesh_instanced(mesh, instances.clone(), camera_bind_group, light_bind_group);
+        }
+    }
+}
+----
+
+마지막으로 렌더 패스에 광원 렌더링 코드를 추가합니다.
+
+[source,rust]
+----
+impl State {
+    // ...
+   fn render(&mut self) -> anyhow::Result<()> {
+        // ...
+        render_pass.set_vertex_buffer(1, self.instance_buffer.slice(..));
+
+        use crate::model::DrawLight; // 새로 추가
+        render_pass.set_pipeline(&self.light_render_pipeline); // 새로 추가
+        render_pass.draw_light_model(
+            &self.obj_model,
+            &self.camera_bind_group,
+            &self.light_bind_group,
+        ); // 새로 추가
+
+        render_pass.set_pipeline(&self.render_pipeline);
+        render_pass.draw_model_instanced(
+            &self.obj_model,
+            0..self.instances.len() as u32,
+            &self.camera_bind_group,
+            &self.light_bind_group, // 새로 추가
+        );
+}
+----
+
+실행해 보면 장면 속에 작은 흰색 큐브(광원)가 떠 있는 모습을 확인할 수 있습니다.
+
+[[fig-t10-light-in-scene]]
+.장면에 추가된 광원 큐브
+image::t10-light-in-scene.png[장면 위에 표시된 흰색 광원 큐브]
+
+=== 주변광(Ambient Lighting)
+
+빛은 우리 눈에 들어오기 전에 주변 사물에 여러 번 반사되는 성질이 있습니다. 그림자 진 곳에서도 사물을 어느 정도 볼 수 있는 이유가 바로 이 때문입니다. 이런 다중 반사를 일일이 시뮬레이션하는 것은 계산 비용이 매우 크므로, 여기서는 근사 기법을 사용합니다. 장면의 다른 부분에서 반사되어 들어오는 빛을 대표하는 **주변광(ambient lighting)** 값을 정의하여 객체에 적용하는 것입니다.
+
+주변광은 빛의 색상과 객체의 색상을 바탕으로 계산됩니다. ``light_bind_group``은 이미 연결해 두었으므로 셰이더에서 사용하기만 하면 됩니다. ``shader.wgsl``의 텍스처 유니폼 선언 아래에 다음 코드를 추가합니다.
+
+[source,wgsl]
+----
+struct Light {
+    position: vec3<f32>,
+    color: vec3<f32>,
+}
+@group(2) @binding(0)
+var<uniform> light: Light;
+----
+
+이어서 프래그먼트 셰이더에서 주변광 색상을 계산하고 적용하도록 수정합니다.
+
+[source,wgsl]
+----
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let object_color: vec4<f32> = textureSample(t_diffuse, s_diffuse, in.tex_coords);
+    
+    // 주변광은 너무 강할 필요가 없으므로 0.1 정도면 충분합니다.
+    let ambient_strength = 0.1;
+    let ambient_color = light.color * ambient_strength;
+
+    let result = ambient_color * object_color.xyz;
+
+    return vec4<f32>(result, object_color.a);
+}
+----
+
+실행하면 어둡게 은은한 빛만 받는 장면을 볼 수 있습니다.
+
+[[fig-t10-ambient-lighting]]
+.주변광만 적용된 장면
+image::t10-ambient_lighting.png[주변광만 적용되어 어둡게 렌더링된 큐브들]
+
+=== 확산광(Diffuse Lighting)
+
+모델 정점에 포함해 두었던 노멀 벡터(normal vector)를 기억하시나요? 드디어 이 벡터를 사용할 차례입니다. 노멀은 표면이 어느 방향을 향하고 있는지를 나타냅니다. 프래그먼트의 노멀과 광원을 가리키는 방향 벡터를 비교하면 해당 프래그먼트가 얼마나 밝거나 어두워야 하는지 알 수 있습니다. 두 단위 벡터의 **내적(dot product)**을 구하면 두 벡터 사이 각도의 코사인(cosine) 값을 얻을 수 있습니다.
+
+[[fig-t10-normal-diagram]]
+.표면 노멀 벡터와 광원 방향 벡터 사이의 각도
+image::t10-normal_diagram.png[노멀 벡터와 광원 벡터의 내적 다이어그램]
+
+노멀 벡터와 광원 벡터의 내적이 ``1.0``이면 현재 프래그먼트가 광원을 정면으로 마주 보고 있다는 뜻이며, 빛의 세기를 온전히 받습니다. 값이 ``0.0`` 이하이면 표면이 광원과 수직이거나 반대쪽을 향하고 있다는 뜻이므로 어둡게 표시됩니다.
+
+``shader.wgsl``의 ``VertexInput``에 노멀 벡터를 추가합니다.
+
+[source,wgsl]
+----
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) tex_coords: vec2<f32>,
+    @location(2) normal: vec3<f32>, // 새로 추가
+};
+----
+
+이 노멀 값과 정점의 월드 위치도 프래그먼트 셰이더로 전달해야 합니다.
+
+[source,wgsl]
+----
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) tex_coords: vec2<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) world_position: vec3<f32>,
+};
+----
+
+우선은 노멀 값을 변환 없이 그대로 넘겨 보겠습니다. 사실 이 방식은 **틀린** 방법이지만, 어떤 문제가 생기는지 확인한 뒤 바로 고쳐 보겠습니다.
+
+[source,wgsl]
+----
+@vertex
+fn vs_main(
+    model: VertexInput,
+    instance: InstanceInput,
+) -> VertexOutput {
+    let model_matrix = mat4x4<f32>(
+        instance.model_matrix_0,
+        instance.model_matrix_1,
+        instance.model_matrix_2,
+        instance.model_matrix_3,
+    );
+    var out: VertexOutput;
+    out.tex_coords = model.tex_coords;
+    out.world_normal = model.normal;
+    var world_position: vec4<f32> = model_matrix * vec4<f32>(model.position, 1.0);
+    out.world_position = world_position.xyz;
+    out.clip_position = camera.view_proj * world_position;
+    return out;
+}
+----
+
+이제 프래그먼트 셰이더에서 확산광을 계산합니다. ``ambient_color`` 계산 아래, ``result`` 계산 위에 다음 코드를 추가합니다.
+
+[source,wgsl]
+----
+let light_dir = normalize(light.position - in.world_position);
+
+let diffuse_strength = max(dot(in.world_normal, light_dir), 0.0);
+let diffuse_color = light.color * diffuse_strength;
+----
+
+이제 ``result``에 ``diffuse_color``를 더합니다.
+
+[source,wgsl]
+----
+let result = (ambient_color + diffuse_color) * object_color.xyz;
+----
+
+실행해 보면 다음과 같은 결과가 나옵니다.
+
+[[fig-t10-ambient-diffuse-wrong]]
+.노멀을 회전시키지 않아 조명이 잘못 계산된 장면
+image::t10-ambient_diffuse_wrong.png[주변광과 잘못된 확산광이 적용된 장면]
+
+=== 노멀 행렬(The Normal Matrix)
+
+방금 정점 노멀을 프래그먼트 셰이더로 그대로 넘기는 것은 잘못된 방법이라고 했습니다. 정확히 무엇이 문제인지 확인하기 위해 장면에서 큐브를 하나만 남기고 y축을 기준으로 180도 회전시켜 보겠습니다.
+
+[source,rust]
+----
+const NUM_INSTANCES_PER_ROW: u32 = 1;
+
+// 인스턴스를 생성하는 루프 내부에서
+let rotation = cgmath::Quaternion::from_axis_angle((0.0, 1.0, 0.0).into(), cgmath::Deg(180.0));
+----
+
+조명 결과 ``result``에서도 ``ambient_color``를 잠시 제거하겠습니다.
+
+[source,wgsl]
+----
+let result = (diffuse_color) * object_color.xyz;
+----
+
+그러면 다음과 같은 화면이 나타납니다.
+
+[[fig-t10-diffuse-wrong]]
+.큐브의 반대쪽 면이 밝게 빛나는 잘못된 확산광 결과
+image::t10-diffuse_wrong.png[광원의 반대편 면이 밝게 표시되는 오류]
+
+명백히 잘못된 결과입니다. 광원이 큐브의 반대쪽 면을 비추고 있기 때문입니다. 객체가 회전할 때 노멀을 함께 회전시키지 않았으므로, 객체가 어느 방향을 향하든 노멀은 언제나 원래 방향을 가리키고 있습니다.
+
+[[fig-t10-normal-not-rotated]]
+.객체는 회전했지만 노멀 벡터는 회전하지 않은 상태
+image::t10-normal_not_rotated.png[객체 회전 시 노멀이 함께 회전하지 않는 현상 설명]
+
+노멀을 올바른 방향으로 변환하려면 모델 행렬을 적용해야 합니다. 다만 여기서는 이동(translation) 없이 회전 정보만 필요합니다. 노멀은 방향을 나타내며 계산 내내 단위 벡터(unit vector)를 유지해야 하기 때문입니다. 노멀을 올바른 방향으로 변환하는 데 사용하는 행렬을 **노멀 행렬(normal matrix)**이라고 합니다.
+
+정점 셰이더 안에서 ``model_matrix``의 역행렬을 구해 노멀 행렬을 계산할 수도 있겠지만, WGSL에는 내장 역행렬 함수가 없어 직접 구현해야 합니다. 게다가 역행렬 계산은 비용이 매우 크며, 모든 정점마다 이를 반복하는 것은 비효율적입니다.
+
+대신 ``InstanceRaw``에 ``normal`` 행렬 필드를 추가하겠습니다. 모델 행렬의 역행렬을 구하는 대신, 인스턴스의 회전(``Quaternion``)으로부터 바로 ``Matrix3``을 생성하면 됩니다.
+
+[NOTE]
+====
+행렬의 회전 성분만 필요하므로 ``Matrix4`` 대신 ``Matrix3``을 사용합니다.
+====
+
+[source,rust]
+----
+#[repr(C)]
+#[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+#[allow(dead_code)]
+struct InstanceRaw {
+    model: [[f32; 4]; 4],
+    normal: [[f32; 3]; 3],
+}
+
+impl model::Vertex for InstanceRaw {
+    fn desc() -> wgpu::VertexBufferLayout<'static> {
+        use std::mem;
+        wgpu::VertexBufferLayout {
+            array_stride: mem::size_of::<InstanceRaw>() as wgpu::BufferAddress,
+            // 스텝 모드를 Vertex에서 Instance로 변경합니다.
+            // 셰이더가 새 인스턴스를 처리하기 시작할 때만 다음 인스턴스 데이터로 넘어갑니다.
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    offset: 0,
+                    // 현재 정점 셰이더는 0, 1번 위치만 쓰지만 이후 2, 3, 4번을 Vertex용으로 사용합니다.
+                    // 충돌을 피하기 위해 5번 슬롯부터 시작합니다.
+                    shader_location: 5,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                // mat4는 4개의 vec4이므로 정점 슬롯 4개를 차지합니다.
+                // 각 vec4마다 슬롯을 정의해야 합니다.
+                wgpu::VertexAttribute {
+                    offset: mem::size_of::<[f32; 4]>() as wgpu::BufferAddress,
+                    shader_location: 6,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: mem::size_of::<[f32; 8]>() as wgpu::BufferAddress,
+                    shader_location: 7,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: mem::size_of::<[f32; 12]>() as wgpu::BufferAddress,
+                    shader_location: 8,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                // 새로 추가
+                wgpu::VertexAttribute {
+                    offset: mem::size_of::<[f32; 16]>() as wgpu::BufferAddress,
+                    shader_location: 9,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: mem::size_of::<[f32; 19]>() as wgpu::BufferAddress,
+                    shader_location: 10,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+                wgpu::VertexAttribute {
+                    offset: mem::size_of::<[f32; 22]>() as wgpu::BufferAddress,
+                    shader_location: 11,
+                    format: wgpu::VertexFormat::Float32x3,
+                },
+            ],
+        }
+    }
+}
+----
+
+``Instance``에서도 노멀 행렬을 생성하도록 ``to_raw`` 메서드를 수정합니다.
+
+[source,rust]
+----
+struct Instance {
+    position: cgmath::Vector3<f32>,
+    rotation: cgmath::Quaternion<f32>,
+}
+
+impl Instance {
+    fn to_raw(&self) -> InstanceRaw {
+        let model =
+            cgmath::Matrix4::from_translation(self.position) * cgmath::Matrix4::from(self.rotation);
+        InstanceRaw {
+            model: model.into(),
+            // 새로 추가
+            normal: cgmath::Matrix3::from(self.rotation).into(),
+        }
+    }
+}
+----
+
+이제 정점 셰이더에서 노멀 행렬을 다시 조립해 적용합니다.
+
+[source,wgsl]
+----
+struct InstanceInput {
+    @location(5) model_matrix_0: vec4<f32>,
+    @location(6) model_matrix_1: vec4<f32>,
+    @location(7) model_matrix_2: vec4<f32>,
+    @location(8) model_matrix_3: vec4<f32>,
+    // 새로 추가
+    @location(9) normal_matrix_0: vec3<f32>,
+    @location(10) normal_matrix_1: vec3<f32>,
+    @location(11) normal_matrix_2: vec3<f32>,
+};
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) tex_coords: vec2<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) world_position: vec3<f32>,
+};
+
+@vertex
+fn vs_main(
+    model: VertexInput,
+    instance: InstanceInput,
+) -> VertexOutput {
+    let model_matrix = mat4x4<f32>(
+        instance.model_matrix_0,
+        instance.model_matrix_1,
+        instance.model_matrix_2,
+        instance.model_matrix_3,
+    );
+    // 새로 추가
+    let normal_matrix = mat3x3<f32>(
+        instance.normal_matrix_0,
+        instance.normal_matrix_1,
+        instance.normal_matrix_2,
+    );
+    var out: VertexOutput;
+    out.tex_coords = model.tex_coords;
+    out.world_normal = normal_matrix * model.normal; // 수정됨!
+    var world_position: vec4<f32> = model_matrix * vec4<f32>(model.position, 1.0);
+    out.world_position = world_position.xyz;
+    out.clip_position = camera.view_proj * world_position;
+    return out;
+}
+----
+
+[NOTE]
+====
+현재 코드에서는 모든 조명 계산을 https://gamedev.stackexchange.com/questions/65783/what-are-world-space-and-eye-space-in-game-development[월드 공간(world space)]에서 수행하고 있습니다. 실무에서는 원점에서 멀리 떨어진 객체의 조명 정밀도 문제를 줄이기 위해 뷰 공간(view space, 또는 시점 공간(eye space))에서 계산하는 것이 더 일반적입니다. 뷰 공간을 사용하려면 노멀 변환에 뷰 행렬의 회전도 포함해야 하며, 카메라가 움직여도 계산이 어긋나지 않도록 광원 위치 역시 ``view_matrix * model_matrix * light_position``처럼 변환해야 합니다.
+
+뷰 공간의 가장 큰 장점은 거대한 월드에서 발생할 수 있는 부동소수점 정밀도 저하를 방지할 수 있다는 점입니다. 뷰 공간에서는 항상 카메라가 원점에 놓이므로 모든 좌표 계산이 작은 숫자로 이루어집니다. 조명 수식 자체는 동일하지만, 사전 설정이 조금 더 필요합니다.
+====
+
+이제 수정된 코드를 실행해 보면 조명이 올바른 면을 비추는 것을 확인할 수 있습니다.
+
+[[fig-t10-diffuse-right]]
+.노멀 행렬을 적용해 올바르게 계산된 확산광
+image::t10-diffuse_right.png[노멀 행렬 적용 후 올바르게 비추어지는 큐브]
+
+다시 모든 큐브 인스턴스와 주변광을 복원하면 다음과 같은 장면이 완성됩니다.
+
+[[fig-t10-ambient-diffuse-lighting]]
+.주변광과 올바른 확산광이 함께 적용된 장면
+image::t10-ambient_diffuse_lighting.png[주변광과 확산광이 모두 적용된 큐브 숲]
+
+[NOTE]
+====
+모델 행렬이 객체에 항상 균일 스케일링(uniform scaling)만 적용한다는 보장이 있다면, 별도의 노멀 행렬 없이 모델 행렬만으로 처리할 수도 있습니다. GitHub 사용자 ``@julhe``가 공유한 다음 코드가 그 방법입니다.
+
+[source,wgsl]
+----
+out.world_normal = (model_matrix * vec4<f32>(model.normal, 0.0)).xyz;
+----
+
+이 방식은 4×4 행렬에 ``w`` 성분이 ``0``인 벡터를 곱하면 이동 성분은 무시되고 회전과 스케일링만 적용된다는 성질을 이용합니다. 다만 조명 계산을 위해서는 노멀이 단위 길이를 유지해야 하므로 결과 벡터를 반드시 정규화(normalize)해야 합니다.
+
+단, 이 기법이 올바르게 동작하려면 스케일링이 **반드시** 균일해야 합니다. 비균일 스케일링이 적용되면 다음 그림처럼 노멀 방향이 왜곡됩니다.
+
+[[fig-t10-normal-scale-issue]]
+.비균일 스케일링 시 모델 행렬을 노멀에 직접 곱했을 때 발생하는 왜곡
+image::t10-normal-scale-issue.png[비균일 스케일링으로 인해 노멀이 표면에 수직이지 않게 왜곡된 그림]
+====
+
+=== 반사광(Specular Lighting)
+
+반사광은 특정 각도에서 객체를 바라볼 때 표면에 나타나는 밝은 하이라이트(highlight)를 표현합니다. 자동차 차체를 볼 때 유난히 반짝이는 부분이 바로 반사광입니다. 빛의 일부가 거울처럼 표면에서 반사되기 때문에, 하이라이트의 위치는 우리가 객체를 바라보는 시점 각도에 따라 달라집니다.
+
+[[fig-t10-specular-diagram]]
+.시선 벡터, 반사 벡터, 광원 벡터 간의 관계
+image::t10-specular_diagram.png[반사광 계산에 사용되는 벡터들의 관계 다이어그램]
+
+반사광은 시점 각도에 따라 달라지므로, 정점 셰이더뿐만 아니라 프래그먼트 셰이더에도 카메라의 위치를 전달해야 합니다.
+
+[source,wgsl]
+----
+struct Camera {
+    view_pos: vec4<f32>,
+    view_proj: mat4x4<f32>,
+}
+@group(1) @binding(0)
+var<uniform> camera: Camera;
+----
+
+[NOTE]
+====
+``light.wgsl``의 ``Camera`` 구조체도 함께 갱신하는 것을 잊지 마세요. Rust의 ``CameraUniform`` 구조체와 레이아웃이 일치하지 않으면 광원이 잘못 렌더링됩니다.
+====
+
+Rust 쪽의 ``CameraUniform`` 구조체도 이에 맞게 수정합니다.
+
+[source,rust]
+----
+// lib.rs
+#[repr(C)]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct CameraUniform {
+    view_position: [f32; 4],
+    view_proj: [[f32; 4]; 4],
+}
+
+impl CameraUniform {
+    fn new() -> Self {
+        Self {
+            view_position: [0.0; 4],
+            view_proj: cgmath::Matrix4::identity().into(),
+        }
+    }
+
+    fn update_view_proj(&mut self, camera: &Camera) {
+        // 유니폼의 16바이트 정렬 요구사항 때문에 Vector4를 사용합니다.
+        self.view_position = camera.eye.to_homogeneous().into();
+        self.view_proj = (OPENGL_TO_WGPU_MATRIX * camera.build_view_projection_matrix()).into();
+    }
+}
+----
+
+이제 카메라 유니폼을 프래그먼트 셰이더에서도 접근할 수 있도록 가시성(visibility)을 수정해야 합니다.
+
+[source,rust]
+----
+// lib.rs
+let camera_bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    entries: &[
+        wgpu::BindGroupLayoutBinding {
+            // ...
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT, // 수정됨!
+            // ...
+        },
+        // ...
+    ],
+    label: None,
+});
+----
+
+프래그먼트 위치에서 카메라를 향하는 시선 방향 벡터(``view_dir``)를 구하고, 노멀과 광원 방향을 이용해 반사 방향 벡터(``reflect_dir``)를 계산합니다.
+
+[source,wgsl]
+----
+// shader.wgsl
+// 프래그먼트 셰이더 내부...
+let view_dir = normalize(camera.view_pos.xyz - in.world_position);
+let reflect_dir = reflect(-light_dir, in.world_normal);
+----
+
+그런 다음 두 벡터의 내적으로 ``specular_strength``를 구하고, 이를 바탕으로 ``specular_color``를 계산합니다.
+
+[source,wgsl]
+----
+let specular_strength = pow(max(dot(view_dir, reflect_dir), 0.0), 32.0);
+let specular_color = specular_strength * light.color;
+----
+
+마지막으로 ``specular_color``를 최종 결과에 더합니다.
+
+[source,wgsl]
+----
+let result = (ambient_color + diffuse_color + specular_color) * object_color.xyz;
+----
+
+실행해 보면 표면에 은은한 하이라이트가 더해진 모습을 볼 수 있습니다.
+
+[[fig-t10-ambient-diffuse-specular]]
+.주변광, 확산광, 반사광이 모두 적용된 장면
+image::t10-ambient_diffuse_specular_lighting.png[주변광, 확산광, 반사광이 모두 적용된 큐브들]
+
+``specular_color`` 성분만 따로 떼어내어 출력해 보면 다음과 같습니다.
+
+[[fig-t10-specular-only]]
+.반사광 성분만 단독으로 렌더링한 결과
+image::t10-specular_lighting.png[반사광 성분만 표시된 화면]
+
+=== 하프 벡터(The Half Direction)
+
+지금까지 우리가 구현한 것은 사실 블린-퐁 모델 중 **퐁(Phong)** 부분에 해당합니다. 퐁 반사 모델도 잘 작동하지만, https://learnopengl.com/Advanced-Lighting/Advanced-Lighting[특정 조건]에서 하이라이트가 부자연스럽게 끊기는 문제가 발생할 수 있습니다. 블린-퐁의 **블린(Blinn)** 개선은 ``view_dir``과 ``light_dir``을 더한 뒤 정규화한 **하프 벡터(half vector)**를 구하고, 이 벡터와 ``normal``의 내적을 사용하면 ``reflect_dir``에서 발생하던 문제 없이 거의 동일한 시각적 결과를 얻을 수 있다는 통찰에서 나왔습니다.
+
+[source,wgsl]
+----
+let view_dir = normalize(camera.view_pos.xyz - in.world_position);
+let half_dir = normalize(view_dir + light_dir);
+
+let specular_strength = pow(max(dot(in.world_normal, half_dir), 0.0), 32.0);
+----
+
+육안으로 큰 차이를 구별하기는 어렵지만, 하프 벡터를 적용한 최종 결과는 다음과 같습니다.
+
+[[fig-t10-half-dir]]
+.하프 벡터를 사용한 블린-퐁 반사광 결과
+image::t10-half_dir.png[블린-퐁 하프 벡터로 렌더링된 최종 조명 결과]

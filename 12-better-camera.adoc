@@ -1,0 +1,481 @@
+ifndef::imagesdir[:imagesdir: images]
+ifndef::stem[:stem: latexmath]
+ifndef::xrefstyle[:xrefstyle: short]
+
+[[ch-12-better-camera]]
+== 더 나은 카메라
+
+그동안 계속 미뤄 왔던 작업을 이제 해 보겠습니다. 카메라를 구현하는 일 자체는 wgpu를 올바르게 사용하는 방법과 직접적인 관련은 없지만, 기존 카메라가 계속 아쉬웠으므로 이참에 제대로 만들어 보겠습니다.
+
+``lib.rs``가 점점 복잡해지고 있으므로 카메라 관련 코드를 담을 ``camera.rs`` 파일을 새로 만들겠습니다. 먼저 필요한 모듈 임포트와 ``OPENGL_TO_WGPU_MATRIX`` 상수를 작성합니다.
+
+[source,rust]
+----
+use cgmath::*;
+use winit::event::*;
+use winit::dpi::PhysicalPosition;
+use instant::Duration;
+use std::f32::consts::FRAC_PI_2;
+
+#[rustfmt::skip]
+pub const OPENGL_TO_WGPU_MATRIX: cgmath::Matrix4<f32> = cgmath::Matrix4::from_cols(
+    cgmath::Vector4::new(1.0, 0.0, 0.0, 0.0),
+    cgmath::Vector4::new(0.0, 1.0, 0.0, 0.0),
+    cgmath::Vector4::new(0.0, 0.0, 0.5, 0.0),
+    cgmath::Vector4::new(0.0, 0.0, 0.5, 1.0),
+);
+
+const SAFE_FRAC_PI_2: f32 = FRAC_PI_2 - 0.0001;
+----
+
+[NOTE]
+====
+``std::time::Instant``는 WASM 환경에서 패닉(panic)을 일으키므로 대신 https://docs.rs/instant[instant 크레이트]를 사용합니다. ``Cargo.toml``에 다음 의존성을 추가해 주세요.
+
+[source,toml]
+----
+[dependencies]
+# ...
+instant = "0.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+instant = { version = "0.1", features = [ "wasm-bindgen" ] }
+----
+====
+
+=== 카메라
+
+다음으로 새로운 ``Camera`` 구조체를 작성합니다. 이번에는 1인칭 시점(FPS) 스타일의 카메라를 구현할 것이므로 위치(``position``)와 요(``yaw``, 수평 회전), 피치(``pitch``, 수직 회전)를 저장합니다. 또한 뷰 행렬을 생성하는 ``calc_matrix`` 메서드를 제공합니다.
+
+[source,rust]
+----
+#[derive(Debug)]
+pub struct Camera {
+    pub position: Point3<f32>,
+    yaw: Rad<f32>,
+    pitch: Rad<f32>,
+}
+
+impl Camera {
+    pub fn new<
+        V: Into<Point3<f32>>,
+        Y: Into<Rad<f32>>,
+        P: Into<Rad<f32>>,
+    >(
+        position: V,
+        yaw: Y,
+        pitch: P,
+    ) -> Self {
+        Self {
+            position: position.into(),
+            yaw: yaw.into(),
+            pitch: pitch.into(),
+        }
+    }
+
+    pub fn calc_matrix(&self) -> Matrix4<f32> {
+        let (sin_pitch, cos_pitch) = self.pitch.0.sin_cos();
+        let (sin_yaw, cos_yaw) = self.yaw.0.sin_cos();
+
+        Matrix4::look_to_rh(
+            self.position,
+            Vector3::new(
+                cos_pitch * cos_yaw,
+                sin_pitch,
+                cos_pitch * sin_yaw
+            ).normalize(),
+            Vector3::unit_y(),
+        )
+    }
+}
+----
+
+=== 투영
+
+투영(projection) 관련 로직은 카메라에서 분리하겠습니다. 투영 행렬은 창 크기가 바뀔 때만 갱신하면 되므로 별도의 ``Projection`` 구조체로 만드는 편이 깔끔합니다.
+
+[source,rust]
+----
+pub struct Projection {
+    aspect: f32,
+    fovy: Rad<f32>,
+    znear: f32,
+    zfar: f32,
+}
+
+impl Projection {
+    pub fn new<F: Into<Rad<f32>>>(
+        width: u32,
+        height: u32,
+        fovy: F,
+        znear: f32,
+        zfar: f32,
+    ) -> Self {
+        Self {
+            aspect: width as f32 / height as f32,
+            fovy: fovy.into(),
+            znear,
+            zfar,
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.aspect = width as f32 / height as f32;
+    }
+
+    pub fn calc_matrix(&self) -> Matrix4<f32> {
+        OPENGL_TO_WGPU_MATRIX * perspective(self.fovy, self.aspect, self.znear, self.zfar)
+    }
+}
+----
+
+한 가지 알아둘 점이 있습니다. 현재 ``cgmath``의 ``perspective`` 함수는 오른손 좌표계(right-handed) 투영 행렬을 반환합니다. 이는 Z축이 화면 __바깥쪽__(관찰자 쪽)을 향한다는 뜻입니다. 만약 Z축이 화면 __안쪽__으로 향하는 왼손 좌표계(left-handed) 투영 행렬을 원한다면 직접 작성해야 합니다.
+
+오른손 좌표계와 왼손 좌표계의 차이는 직접 손을 뻗어 보면 쉽게 알 수 있습니다. 엄지손가락을 오른쪽으로 가리키면 X축, 검지손가락을 위쪽으로 가리키면 Y축, 중지손가락을 펴면 Z축이 됩니다. 오른손에서는 중지가 자신을 향해 가리키고, 왼손에서는 바깥쪽(화면 안쪽)을 향해 가리키게 됩니다.
+
+=== 카메라 컨트롤러
+
+카메라 구조가 바뀌었으니 이에 맞는 새로운 카메라 컨트롤러도 필요합니다. ``camera.rs``에 다음 코드를 추가합니다.
+
+[source,rust]
+----
+#[derive(Debug)]
+pub struct CameraController {
+    amount_left: f32,
+    amount_right: f32,
+    amount_forward: f32,
+    amount_backward: f32,
+    amount_up: f32,
+    amount_down: f32,
+    rotate_horizontal: f32,
+    rotate_vertical: f32,
+    scroll: f32,
+    speed: f32,
+    sensitivity: f32,
+}
+
+impl CameraController {
+    pub fn new(speed: f32, sensitivity: f32) -> Self {
+        Self {
+            amount_left: 0.0,
+            amount_right: 0.0,
+            amount_forward: 0.0,
+            amount_backward: 0.0,
+            amount_up: 0.0,
+            amount_down: 0.0,
+            rotate_horizontal: 0.0,
+            rotate_vertical: 0.0,
+            scroll: 0.0,
+            speed,
+            sensitivity,
+        }
+    }
+
+    pub fn process_keyboard(&mut self, key: VirtualKeyCode, state: ElementState) -> bool{
+        let amount = if state == ElementState::Pressed { 1.0 } else { 0.0 };
+        match key {
+            VirtualKeyCode::W | VirtualKeyCode::Up => {
+                self.amount_forward = amount;
+                true
+            }
+            VirtualKeyCode::S | VirtualKeyCode::Down => {
+                self.amount_backward = amount;
+                true
+            }
+            VirtualKeyCode::A | VirtualKeyCode::Left => {
+                self.amount_left = amount;
+                true
+            }
+            VirtualKeyCode::D | VirtualKeyCode::Right => {
+                self.amount_right = amount;
+                true
+            }
+            VirtualKeyCode::Space => {
+                self.amount_up = amount;
+                true
+            }
+            VirtualKeyCode::LShift => {
+                self.amount_down = amount;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse_dx: f64, mouse_dy: f64) {
+        self.rotate_horizontal = mouse_dx as f32;
+        self.rotate_vertical = mouse_dy as f32;
+    }
+
+    pub fn handle_mouse_scroll(&mut self, delta: &MouseScrollDelta) {
+        self.scroll = -match delta {
+            // 한 줄 스크롤을 대략 100픽셀로 가정합니다
+            MouseScrollDelta::LineDelta(_, scroll) => scroll * 100.0,
+            MouseScrollDelta::PixelDelta(PhysicalPosition {
+                y: scroll,
+                ..
+            }) => *scroll as f32,
+        };
+    }
+
+    pub fn update_camera(&mut self, camera: &mut Camera, dt: Duration) {
+        let dt = dt.as_secs_f32();
+
+        // 앞/뒤 및 좌/우 이동
+        let (yaw_sin, yaw_cos) = camera.yaw.0.sin_cos();
+        let forward = Vector3::new(yaw_cos, 0.0, yaw_sin).normalize();
+        let right = Vector3::new(-yaw_sin, 0.0, yaw_cos).normalize();
+        camera.position += forward * (self.amount_forward - self.amount_backward) * self.speed * dt;
+        camera.position += right * (self.amount_right - self.amount_left) * self.speed * dt;
+
+        // 앞/뒤로 가까이 다가가거나 멀어지기(일종의 "줌")
+        // 참고: 실제 광학 줌이 아니라 카메라 위치를 이동시킵니다.
+        // 관찰하려는 물체에 쉽게 다가갈 수 있도록 추가한 기능입니다.
+        let (pitch_sin, pitch_cos) = camera.pitch.0.sin_cos();
+        let scrollward = Vector3::new(pitch_cos * yaw_cos, pitch_sin, pitch_cos * yaw_sin).normalize();
+        camera.position += scrollward * self.scroll * self.speed * self.sensitivity * dt;
+        self.scroll = 0.0;
+
+        // 위/아래 이동. 롤(roll) 회전을 사용하지 않으므로
+        // y 좌표를 직접 수정하기만 하면 됩니다.
+        camera.position.y += (self.amount_up - self.amount_down) * self.speed * dt;
+
+        // 회전
+        camera.yaw += Rad(self.rotate_horizontal) * self.sensitivity * dt;
+        camera.pitch += Rad(-self.rotate_vertical) * self.sensitivity * dt;
+
+        // 매 프레임 process_mouse가 호출되지 않으면 이 값들이 0으로
+        // 초기화되지 않아 카메라가 계속 회전하게 됩니다.
+        self.rotate_horizontal = 0.0;
+        self.rotate_vertical = 0.0;
+
+        // 카메라가 너무 위나 아래로 꺾이지 않도록 각도를 제한합니다.
+        if camera.pitch < -Rad(SAFE_FRAC_PI_2) {
+            camera.pitch = -Rad(SAFE_FRAC_PI_2);
+        } else if camera.pitch > Rad(SAFE_FRAC_PI_2) {
+            camera.pitch = Rad(SAFE_FRAC_PI_2);
+        }
+    }
+}
+----
+
+=== lib.rs 정리하기
+
+가장 먼저 ``lib.rs``에 남아 있던 기존 ``Camera``, ``CameraController``, 그리고 ``OPENGL_TO_WGPU_MATRIX``를 삭제합니다. 그런 다음 ``camera.rs`` 모듈을 선언합니다.
+
+[source,rust]
+----
+mod model;
+mod texture;
+mod camera; // 새로 추가!
+----
+
+이제 ``update_view_proj`` 메서드가 새로운 ``Camera``와 ``Projection``을 사용하도록 수정합니다.
+
+[source,rust]
+----
+impl CameraUniform {
+    // ...
+
+    // 변경됨!
+    fn update_view_proj(&mut self, camera: &camera::Camera, projection: &camera::Projection) {
+        self.view_position = camera.position.to_homogeneous().into();
+        self.view_proj = (projection.calc_matrix() * camera.calc_matrix()).into();
+    }
+}
+----
+
+``State`` 구조체에서도 새로운 ``Camera``, ``Projection``, ``CameraController``를 사용하도록 변경합니다. 또한 마우스 버튼이 눌려 있는지 추적하기 위해 ``mouse_pressed`` 필드를 추가합니다.
+
+[source,rust]
+----
+pub struct State {
+    // ...
+    camera: camera::Camera, // 변경됨!
+    projection: camera::Projection, // 새로 추가!
+    camera_controller: camera::CameraController, // 변경됨!
+    // ...
+    // 새로 추가!
+    mouse_pressed: bool,
+}
+----
+
+아직 임포트하지 않았다면 ``winit::dpi::PhysicalPosition``도 임포트해 주세요.
+
+``State::new()`` 함수도 다음과 같이 갱신합니다.
+
+[source,rust]
+----
+impl State {
+    async fn new(window: Arc<Window>) -> anyhow::Result<State> {
+        // ...
+
+        // 변경됨!
+        let camera = camera::Camera::new((0.0, 5.0, 10.0), cgmath::Deg(-90.0), cgmath::Deg(-20.0));
+        let projection = camera::Projection::new(config.width, config.height, cgmath::Deg(45.0), 0.1, 100.0);
+        let camera_controller = camera::CameraController::new(4.0, 0.4);
+
+        // ...
+
+        camera_uniform.update_view_proj(&camera, &projection); // 변경됨!
+
+        // ...
+
+        Self {
+            // ...
+            camera,
+            projection, // 새로 추가!
+            camera_controller,
+            // ...
+            mouse_pressed: false, // 새로 추가!
+        }
+    }
+}
+----
+
+``resize`` 메서드에서도 ``projection``의 크기를 갱신해 주어야 합니다.
+
+[source,rust]
+----
+fn resize(&mut self, width: u32, height: u32) {
+    // 변경됨!
+    self.projection.resize(width, height);
+    // ...
+}
+----
+
+``input()`` 메서드도 수정해야 합니다. 지금까지는 카메라 조작에 ``WindowEvent``를 사용해 왔습니다. 이 방식도 동작은 하지만 최선의 해결책은 아닙니다. https://docs.rs/winit/0.24.0/winit/event/enum.WindowEvent.html?search=#variant.CursorMoved[winit 공식 문서]에 따르면 운영체제는 커서 가속(cursor acceleration) 같은 효과를 적용하기 위해 ``CursorMoved`` 이벤트의 데이터를 변형하는 경우가 많기 때문입니다.
+
+이를 해결하기 위해 ``input()`` 함수가 ``WindowEvent`` 대신 ``DeviceEvent``를 처리하도록 바꿀 수도 있겠지만, macOS와 WASM에서는 키보드 및 버튼 입력이 ``DeviceEvent``로 발생하지 않습니다. 따라서 ``input()``에서 ``CursorMoved`` 처리를 제거하고, 대신 이벤트 루프(``run()``) 안에서 마우스 이동 ``DeviceEvent``를 받아 ``camera_controller.process_mouse()``를 직접 호출하겠습니다.
+
+[source,rust]
+----
+// 변경됨!
+fn input(&mut self, event: &WindowEvent) -> bool {
+    match event {
+        WindowEvent::KeyboardInput {
+            event:
+                KeyEvent {
+                    physical_key: PhysicalKey::Code(key),
+                    state,
+                    ..
+                },
+            ..
+        } => self.camera_controller.process_keyboard(*key, *state),
+        WindowEvent::MouseWheel { delta, .. } => {
+            self.camera_controller.process_scroll(delta);
+            true
+        }
+        WindowEvent::MouseInput {
+            button: MouseButton::Left,
+            state,
+            ..
+        } => {
+            self.mouse_pressed = *state == ElementState::Pressed;
+            true
+        }
+        _ => false,
+    }
+}
+----
+
+``run()``(또는 ``main()``) 이벤트 루프의 변경 사항은 다음과 같습니다.
+
+[source,rust]
+----
+fn main() {
+    // ...
+    event_loop.run(move |event, control_flow| {
+        match event {
+            // ...
+            // 새로 추가!
+            Event::DeviceEvent {
+                event: DeviceEvent::MouseMotion{ delta, },
+                .. // 현재는 device_id를 사용하지 않습니다
+            } => if state.mouse_pressed {
+                state.camera_controller.process_mouse(delta.0, delta.1)
+            }
+            // 변경됨!
+            Event::WindowEvent {
+                ref event,
+                window_id,
+            } if window_id == state.window().id() && !state.input(event) => {
+                match event {
+                    #[cfg(not(target_arch="wasm32"))]
+                    WindowEvent::CloseRequested
+                    | WindowEvent::KeyboardInput {
+                        event:
+                            KeyEvent {
+                                state: ElementState::Pressed,
+                                physical_key: PhysicalKey::Code(KeyCode::Escape),
+                                ..
+                            },
+                        ..
+                    } => control_flow.exit(),
+                    WindowEvent::Resized(physical_size) => {
+                        state.resize(*physical_size);
+                    }
+                    WindowEvent::ScaleFactorChanged { new_inner_size, .. } => {
+                        state.resize(**new_inner_size);
+                    }
+                    _ => {}
+                }
+            }
+            // ...
+        }
+    });
+}
+----
+
+``update`` 함수에 대해서는 조금 더 설명이 필요합니다. ``CameraController``의 ``update_camera`` 메서드는 ``dt: Duration`` 매개변수를 받습니다. 이는 프레임 사이의 경과 시간(델타 타임, delta time)을 뜻하며, 프레임 속도에 종속되지 않고 카메라가 부드럽게 움직이도록 만들어 줍니다. 기존에는 ``dt``를 계산하지 않았으므로 이제 ``update``의 매개변수로 전달받도록 수정하겠습니다.
+
+[source,rust]
+----
+fn update(&mut self, dt: instant::Duration) {
+    // 변경됨!
+    self.camera_controller.update_camera(&mut self.camera, dt);
+    self.camera_uniform.update_view_proj(&self.camera, &self.projection);
+
+    // ..
+}
+----
+
+이왕 ``dt``를 도입한 김에 광원 회전에도 ``dt``를 적용하겠습니다.
+
+[source,rust]
+----
+self.light_uniform.position =
+    (cgmath::Quaternion::from_axis_angle((0.0, 1.0, 0.0).into(), cgmath::Deg(60.0 * dt.as_secs_f32()))
+    * old_position).into(); // 변경됨!
+----
+
+마지막으로 ``main`` 함수에서 매 프레임마다 ``dt``를 계산해 ``state.update(dt)``로 넘겨줍니다.
+
+[source,rust]
+----
+fn main() {
+    // ...
+    let mut state = State::new(&window).await;
+    let mut last_render_time = instant::Instant::now();  // 새로 추가!
+    event_loop.run(move |event, control_flow| {
+        match event {
+            // ...
+            // 변경됨!
+            Event::RedrawRequested(window_id) if window_id == state.window().id() => {
+                let now = instant::Instant::now();
+                let dt = now - last_render_time;
+                last_render_time = now;
+                state.update(dt);
+                // ...
+            }
+            _ => {}
+        }
+    });
+}
+----
+
+이제 실행해 보면 원하는 어느 방향으로든 자유롭게 카메라를 움직이며 장면을 둘러볼 수 있습니다.
+
+[[fig-t12-screenshot]]
+.새로운 FPS 스타일 카메라로 장면을 자유롭게 탐색한 모습
+image::t12-screenshot.png[새로운 카메라로 렌더링한 장면 스크린샷]

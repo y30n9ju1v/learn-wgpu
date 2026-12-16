@@ -1,0 +1,74 @@
+= wgpu로 배우는 현대 그래픽스: Learn wgpu
+Ben Hansen (sotrh)
+:doctype: book
+:encoding: utf-8
+:lang: ko
+:stem: latexmath
+:imagesdir: images
+:icons: font
+:toc: left
+:toclevels: 3
+:toc-title: 목차
+:sectnums:
+:sectnumlevels: 3
+:sectanchors:
+:sectlinks:
+:chapter-signifier!:
+:appendix-caption: 부록
+:figure-caption: 그림
+:table-caption: 표
+:listing-caption: 코드
+:example-caption: 예제
+:note-caption: 참고
+:tip-caption: 팁
+:important-caption: 중요
+:warning-caption: 주의
+:caution-caption: 경고
+:xrefstyle: short
+:source-highlighter: rouge
+
+// ============================================================================
+// 앞부분 (Front Matter)
+// ============================================================================
+
+include::00-introduction.adoc[]
+
+// ============================================================================
+// 1부: 기초 — wgpu 파이프라인과 3D 렌더링 입문
+// ============================================================================
+
+[[part-beginner]]
+= 1부: 기초 — wgpu 파이프라인과 3D 렌더링 입문
+
+include::01-window.adoc[]
+
+include::02-surface.adoc[]
+
+include::03-pipeline.adoc[]
+
+include::04-buffers-and-indices.adoc[]
+
+include::05-textures-and-bind-groups.adoc[]
+
+include::06-uniforms-and-camera.adoc[]
+
+include::07-instancing.adoc[]
+
+include::08-depth-buffer.adoc[]
+
+include::09-model-loading.adoc[]
+
+// ============================================================================
+// 2부: 중급 — 조명, 노멀 매핑, 카메라, HDR 렌더링
+// ============================================================================
+
+[[part-intermediate]]
+= 2부: 중급 — 조명, 노멀 매핑, 카메라, HDR 렌더링
+
+include::10-working-with-lights.adoc[]
+
+include::11-normal-mapping.adoc[]
+
+include::12-better-camera.adoc[]
+
+include::13-hdr-rendering.adoc[]

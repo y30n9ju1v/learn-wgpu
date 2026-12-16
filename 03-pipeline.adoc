@@ -1,0 +1,361 @@
+ifndef::imagesdir[:imagesdir: images]
+ifndef::stem[:stem: latexmath]
+ifndef::xrefstyle[:xrefstyle: short]
+
+[[ch-03-pipeline]]
+== 파이프라인(The Pipeline)
+
+=== 파이프라인이란 무엇인가?
+
+OpenGL에 익숙하다면 셰이더 프로그램(shader program)을 사용해 본 기억이 있을 것입니다. 파이프라인은 셰이더 프로그램보다 훨씬 견고하고 포괄적인 개념이라고 생각하면 됩니다. 파이프라인은 GPU가 주어진 데이터 집합을 처리할 때 수행해야 할 모든 단계를 기술합니다. 이 장에서는 구체적으로 ``RenderPipeline``을 생성해 보겠습니다.
+
+=== 잠깐, 셰이더란?
+
+셰이더(shader)는 데이터에 연산을 수행하기 위해 GPU로 보내는 작은 프로그램입니다. 주요 셰이더 유형에는 정점(vertex), 프래그먼트(fragment), 컴퓨트(compute) 세 가지가 있습니다. 지오메트리 셰이더나 테셀레이션 셰이더 같은 다른 유형도 존재하지만 WebGL에서는 지원되지 않으며, 일반적으로도 사용을 피하는 편이 좋습니다(https://community.khronos.org/t/does-the-use-of-geometric-shaders-significantly-reduce-performance/106326[관련 논의 참고]). 여기서는 정점 셰이더와 프래그먼트 셰이더만 사용하겠습니다.
+
+=== 정점과 프래그먼트는 무엇인가?
+
+정점(vertex)은 3D 공간(또는 2D 공간)의 한 점입니다. 이 정점들을 2개씩 묶으면 선분이 되고, 3개씩 묶으면 삼각형이 됩니다.
+
+[[fig-t03-vertices]]
+.정점들이 모여 선과 삼각형을 구성하는 모습
+image::t03-tutorial3-pipeline-vertices.png[정점 그래픽]
+
+대부분의 현대 렌더링 기법은 정육면체 같은 단순한 도형부터 사람처럼 복잡한 형태까지 모든 모양을 삼각형으로 표현합니다. 이러한 삼각형은 각 꼭짓점을 이루는 점인 정점들의 집합으로 저장됩니다.
+
+우리는 정점 셰이더를 사용해 이 정점들을 조작하고 변환하여 원하는 모양과 위치로 배치합니다.
+
+그다음 정점들은 프래그먼트(fragment)로 변환됩니다. 최종 이미지의 모든 픽셀은 적어도 하나 이상의 프래그먼트를 가지며, 각 프래그먼트는 대응하는 픽셀에 복사될 색상 값을 갖습니다. 프래그먼트의 색상을 결정하는 역할이 바로 프래그먼트 셰이더입니다.
+
+=== WGSL
+
+https://www.w3.org/TR/WGSL/[WebGPU Shading Language](WGSL)는 WebGPU의 공식 셰이더 언어입니다. WGSL은 각 백엔드에 대응하는 셰이더 언어(예: Vulkan의 SPIR-V, Metal의 MSL, DX12의 HLSL, OpenGL의 GLSL)로 쉽게 변환될 수 있도록 설계되었습니다. 이 변환은 내부적으로 처리되므로 개발자가 세부 구현을 신경 쓸 필요는 거의 없습니다. wgpu에서는 https://github.com/gfx-rs/wgpu/tree/trunk/naga[naga]라는 라이브러리가 이 역할을 담당합니다.
+
+참고로 일부 WebGPU 구현체에서는 SPIR-V도 지원하지만, 이는 WGSL로의 전환 기간 동안 제공되는 임시 조치이며 향후 제거될 예정입니다(SPIR-V와 WGSL을 둘러싼 배경이 궁금하다면 https://kvark.github.io/spirv/2021/05/01/spirv-horrors.html[이 블로그 글]을 참고하세요).
+
+[NOTE]
+====
+예전에 이 튜토리얼을 본 적이 있다면 GLSL에서 WGSL로 전환된 것을 눈치채셨을 것입니다. wgpu에서 GLSL 지원은 부차적인 요소이고 WGSL이 1급(first-class) 셰이더 언어이므로, 모든 튜토리얼을 WGSL 기준으로 전환했습니다. 일부 쇼케이스 예제는 여전히 GLSL을 사용하지만, 본 튜토리얼과 앞으로의 모든 예제는 WGSL을 사용합니다.
+====
+
+[NOTE]
+====
+WGSL 명세와 wgpu의 지원 기능은 여전히 발전 중입니다. 작업 중 문제가 발생하면 https://app.element.io/#/room/#wgpu:matrix.org[wgpu Matrix 커뮤니티]에서 도움을 받을 수 있습니다.
+====
+
+=== 셰이더 작성하기
+
+``main.rs``와 같은 폴더에 ``shader.wgsl`` 파일을 만들고 다음 코드를 작성합니다.
+
+[source,wgsl]
+----
+// Vertex shader
+
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+};
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) in_vertex_index: u32,
+) -> VertexOutput {
+    var out: VertexOutput;
+    let x = f32(1 - i32(in_vertex_index)) * 0.5;
+    let y = f32(i32(in_vertex_index & 1u) * 2 - 1) * 0.5;
+    out.clip_position = vec4<f32>(x, y, 0.0, 1.0);
+    return out;
+}
+----
+
+먼저 정점 셰이더의 출력을 담을 구조체 ``VertexOutput``을 선언합니다. 현재는 정점의 ``clip_position`` 필드 하나만 포함합니다. ``@builtin(position)`` 어트리뷰트는 이 값을 정점의 https://en.wikipedia.org/wiki/Clip_coordinates[클립 좌표(clip coordinates)]로 사용하라고 wgpu에 알려줍니다. GLSL의 ``gl_Position`` 변수에 해당합니다.
+
+[NOTE]
+====
+``vec4`` 같은 벡터 타입은 제네릭입니다. 따라서 벡터가 담을 요소의 타입을 명시해야 합니다. 예를 들어 32비트 부동소수점 3D 벡터는 ``vec3<f32>``로 표기합니다.
+====
+
+다음은 ``vs_main`` 함수입니다. ``@vertex`` 어트리뷰트로 이 함수가 정점 셰이더의 진입점임을 표시합니다. 매개변수로 ``@builtin(vertex_index)``에서 값을 전달받는 ``u32`` 타입의 ``in_vertex_index``를 받습니다.
+
+그다음 ``VertexOutput`` 타입의 변수 ``out``을 선언하고, 삼각형의 ``x``, ``y`` 좌표를 계산할 두 변수를 만듭니다.
+
+[NOTE]
+====
+코드의 ``f32()``와 ``i32()``는 타입 변환(캐스팅)의 예입니다.
+====
+
+[NOTE]
+====
+``var``로 선언한 변수는 값을 변경할 수 있지만 타입을 명시해야 합니다. 반면 ``let``으로 선언한 변수는 타입이 추론되지만 셰이더 실행 도중 값을 변경할 수 없습니다.
+====
+
+이제 계산한 ``clip_position``을 ``out``에 저장하고 반환하면 정점 셰이더가 완성됩니다.
+
+[NOTE]
+====
+사실 이 예제에서는 구조체가 꼭 필요하지 않으므로 다음과 같이 작성할 수도 있습니다.
+
+[source,wgsl]
+----
+@vertex
+fn vs_main(
+    @builtin(vertex_index) in_vertex_index: u32
+) -> @builtin(position) vec4<f32> {
+    // 정점 셰이더 코드...
+}
+----
+
+하지만 곧 ``VertexOutput``에 더 많은 필드를 추가할 예정이므로 지금부터 구조체를 사용하는 편이 좋습니다.
+====
+
+다음은 프래그먼트 셰이더입니다. 같은 ``shader.wgsl`` 파일에 다음 코드를 추가합니다.
+
+[source,wgsl]
+----
+// Fragment shader
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.3, 0.2, 0.1, 1.0);
+}
+----
+
+이 코드는 현재 프래그먼트의 색상을 갈색으로 지정합니다.
+
+[NOTE]
+====
+정점 셰이더의 진입점은 ``vs_main``, 프래그먼트 셰이더의 진입점은 ``fs_main``으로 서로 다른 이름을 사용했습니다. 초기 버전의 wgpu에서는 두 함수가 같은 이름을 가져도 괜찮았지만, 최신 https://www.w3.org/TR/WGSL/#declaration-and-scope[WGSL 명세]에서는 진입점 이름이 서로 달라야 합니다. 따라서 이 튜토리얼 전체에서는 ``wgpu`` 공식 예제의 관례를 따라 이 명명 규칙을 사용합니다.
+====
+
+``@location(0)`` 어트리뷰트는 이 함수가 반환하는 ``vec4`` 값을 첫 번째 색상 타깃(color target)에 저장하라고 wgpu에 지시합니다. 이 내용은 잠시 뒤에 더 자세히 알아보겠습니다.
+
+[NOTE]
+====
+프래그먼트 셰이더에서 ``@builtin(position)``의 값은 https://gpuweb.github.io/gpuweb/#coordinate-systems[프레임버퍼 공간(framebuffer space)] 기준입니다. 즉, 윈도우 크기가 800×600이라면 ``clip_position``의 ``x``는 0~800, ``y``는 0~600 범위의 값을 가지며 ``y = 0``이 화면의 맨 위쪽입니다. 특정 프래그먼트의 픽셀 좌표를 알고 싶을 때는 유용하지만, 원래의 클립 공간 위치 좌표가 필요하다면 다음과 같이 별도의 필드로 전달해야 합니다.
+
+[source,wgsl]
+----
+struct VertexOutput {
+    @builtin(position) clip_position: vec4<f32>,
+    @location(0) vert_pos: vec3<f32>,
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) in_vertex_index: u32,
+) -> VertexOutput {
+    var out: VertexOutput;
+    let x = f32(1 - i32(in_vertex_index)) * 0.5;
+    let y = f32(i32(in_vertex_index & 1u) * 2 - 1) * 0.5;
+    out.clip_position = vec4<f32>(x, y, 0.0, 1.0);
+    out.vert_pos = out.clip_position.xyz;
+    return out;
+}
+----
+====
+
+=== 셰이더는 어떻게 사용할까?
+
+이제 드디어 이 장의 제목인 파이프라인을 만들 차례입니다. 먼저 ``State`` 구조체에 ``render_pipeline`` 필드를 추가합니다.
+
+[source,rust]
+----
+// lib.rs
+pub struct State {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    is_surface_configured: bool,
+    window: Arc<Window>,
+    // 새로 추가!
+    render_pipeline: wgpu::RenderPipeline,
+}
+----
+
+이제 ``new()`` 메서드로 이동해 파이프라인을 생성해 보겠습니다. ``render_pipeline``에 필요하므로 먼저 앞서 작성한 셰이더를 불러와야 합니다.
+
+[source,rust]
+----
+let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    label: Some("Shader"),
+    source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+});
+----
+
+[NOTE]
+====
+``include_wgsl!`` 매크로를 사용하면 ``ShaderModuleDescriptor``를 더 간결하게 생성할 수 있습니다.
+
+[source,rust]
+----
+let shader = device.create_shader_module(wgpu::include_wgsl!("shader.wgsl"));
+----
+====
+
+한 가지 더, ``PipelineLayout``을 만들어야 합니다. 이에 대해서는 버퍼(``Buffer``)를 다룬 뒤에 더 자세히 설명하겠습니다.
+
+[source,rust]
+----
+let render_pipeline_layout =
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Render Pipeline Layout"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+----
+
+이제 ``render_pipeline``을 생성할 모든 준비가 끝났습니다.
+
+[source,rust]
+----
+let render_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    label: Some("Render Pipeline"),
+    layout: Some(&render_pipeline_layout),
+    vertex: wgpu::VertexState {
+        module: &shader,
+        entry_point: Some("vs_main"), // 1.
+        buffers: &[], // 2.
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+    },
+    fragment: Some(wgpu::FragmentState { // 3.
+        module: &shader,
+        entry_point: Some("fs_main"),
+        targets: &[Some(wgpu::ColorTargetState { // 4.
+            format: config.format,
+            blend: Some(wgpu::BlendState::REPLACE),
+            write_mask: wgpu::ColorWrites::ALL,
+        })],
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+    }),
+    // 이어짐 ...
+----
+
+여기서 눈여겨볼 부분은 다음과 같습니다.
+
+. ``entry_point``에서 셰이더 내부의 어떤 함수를 진입점으로 사용할지 지정합니다. 앞서 ``@vertex``와 ``@fragment``로 표시한 함수들입니다.
+. ``buffers`` 필드는 정점 셰이더에 어떤 형식의 정점 데이터를 전달할지 wgpu에 알려줍니다. 지금은 정점 셰이더 내부에서 정점 좌표를 직접 계산하고 있으므로 빈 슬라이스로 둡니다. 다음 장에서 이곳을 채우게 됩니다.
+. ``fragment``는 문법상 선택 사항이므로 ``Some()``으로 감싸야 합니다. 서피스에 색상 데이터를 기록하려면 프래그먼트 상태가 필요합니다.
+. ``targets`` 필드는 어떤 색상 출력을 설정할지 wgpu에 알려줍니다. 현재는 서피스용 출력 하나만 필요합니다. 복사가 간편하도록 서피스의 포맷(``config.format``)을 그대로 사용하고, 블렌딩은 기존 픽셀 데이터를 새 데이터로 덮어쓰는 ``BlendState::REPLACE``로 지정합니다. 또한 빨강, 초록, 파랑, 알파 모든 채널에 기록하도록 ``ColorWrites::ALL``을 지정합니다. __색상 타깃 상태에 대해서는 텍스처를 다룰 때 더 자세히 알아보겠습니다.__
+
+이어서 나머지 필드를 작성합니다.
+
+[source,rust]
+----
+    primitive: wgpu::PrimitiveState {
+        topology: wgpu::PrimitiveTopology::TriangleList, // 1.
+        strip_index_format: None,
+        front_face: wgpu::FrontFace::Ccw, // 2.
+        cull_mode: Some(wgpu::Face::Back),
+        // Fill 외의 값을 사용하려면 Features::NON_FILL_POLYGON_MODE가 필요합니다.
+        polygon_mode: wgpu::PolygonMode::Fill,
+        // Features::DEPTH_CLIP_CONTROL이 필요합니다.
+        unclipped_depth: false,
+        // Features::CONSERVATIVE_RASTERIZATION이 필요합니다.
+        conservative: false,
+    },
+    // 이어짐 ...
+----
+
+``primitive`` 필드는 정점들을 삼각형으로 변환할 때 어떻게 해석할지 설명합니다.
+
+. ``PrimitiveTopology::TriangleList``는 정점 3개마다 하나의 삼각형을 구성함을 의미합니다.
+. ``front_face``와 ``cull_mode`` 필드는 삼각형이 앞면을 향하는지 판별하고 뒷면을 어떻게 처리할지 wgpu에 알려줍니다. ``FrontFace::Ccw``는 정점이 반시계 방향(counter-clockwise)으로 배치된 삼각형을 앞면으로 간주합니다. ``Some(wgpu::Face::Back)``을 지정하면 앞면을 향하지 않는 삼각형은 컬링(culling)되어 렌더링에서 제외됩니다. 컬링에 대해서는 버퍼를 다룰 때 좀 더 자세히 설명하겠습니다.
+
+[source,rust]
+----
+    depth_stencil: None, // 1.
+    multisample: wgpu::MultisampleState {
+        count: 1, // 2.
+        mask: !0, // 3.
+        alpha_to_coverage_enabled: false, // 4.
+    },
+    multiview_mask: None, // 5.
+    cache: None, // 6.
+});
+----
+
+나머지 설정은 비교적 간단합니다.
+
+. 현재는 깊이/스텐실 버퍼를 사용하지 않으므로 ``depth_stencil``을 ``None``으로 둡니다. __나중에 변경할 예정입니다.__
+. ``count``는 파이프라인이 사용할 샘플 수를 결정합니다. 멀티샘플링은 복잡한 주제이므로 여기서는 다루지 않습니다.
+. ``mask``는 어떤 샘플을 활성화할지 지정합니다. ``!0``은 모든 샘플을 활성화함을 의미합니다.
+. ``alpha_to_coverage_enabled``는 안티앨리어싱(anti-aliasing)과 관련이 있습니다. 여기서는 다루지 않으므로 ``false``로 둡니다.
+. ``multiview_mask``는 렌더 어태치먼트가 몇 개의 배열 레이어를 가질 수 있는지 나타냅니다. 배열 텍스처에 렌더링하지 않으므로 ``None``으로 설정합니다.
+. ``cache``는 wgpu가 셰이더 컴파일 데이터를 캐싱할 수 있도록 해 줍니다. 주로 Android 빌드 타깃에서 유용합니다.
+
+이제 ``State``를 반환할 때 ``render_pipeline``을 포함하기만 하면 됩니다.
+
+[source,rust]
+----
+// new()
+Ok(Self {
+    surface,
+    device,
+    queue,
+    config,
+    is_surface_configured: false,
+    render_pipeline,
+    window,
+})
+----
+
+=== 파이프라인 사용하기
+
+지금 프로그램을 실행해 보면 시작 시간이 약간 길어졌을 뿐, 여전히 앞 장에서 본 파란 화면만 표시됩니다. ``render_pipeline``을 생성하기는 했지만, ``render()`` 함수에서 실제로 파이프라인을 사용하도록 수정하지 않았기 때문입니다.
+
+[source,rust]
+----
+// render()
+
+// ...
+{
+    // 1.
+    let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("Render Pass"),
+        color_attachments: &[
+            // 프래그먼트 셰이더의 @location(0)이 가리키는 대상입니다.
+            Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(
+                        wgpu::Color {
+                            r: 0.1,
+                            g: 0.2,
+                            b: 0.3,
+                            a: 1.0,
+                        }
+                    ),
+                    store: wgpu::StoreOp::Store,
+                }
+            })
+        ],
+        depth_stencil_attachment: None,
+        occlusion_query_set: None,
+        timestamp_writes: None,
+        multiview_mask: None,
+    });
+
+    // 새로 추가!
+    render_pass.set_pipeline(&self.render_pipeline); // 2.
+    render_pass.draw(0..3, 0..1); // 3.
+}
+// ...
+----
+
+변경된 내용은 많지 않지만 하나씩 확인해 보겠습니다.
+
+. ``_render_pass``의 이름을 ``render_pass``로 바꾸고 가변(``mut``)으로 선언했습니다.
+. 방금 생성한 파이프라인을 ``render_pass``에 설정합니다.
+. 정점 3개와 인스턴스 1개로 그리기를 수행하라고 wgpu에 지시합니다. 정점 셰이더의 ``@builtin(vertex_index)`` 값이 바로 이 범위(``0..3``)에서 전달됩니다.
+
+이제 실행하면 <<fig-t03-triangle>>과 같이 깔끔한 갈색 삼각형이 화면에 나타납니다.
+
+[[fig-t03-triangle]]
+.렌더 파이프라인으로 그린 갈색 삼각형
+image::t03-tutorial3-pipeline-triangle.png[갈색 삼각형]
+
+=== 도전 과제
+
+삼각형의 위치 데이터를 이용해 색상을 계산한 뒤 프래그먼트 셰이더로 전달하는 두 번째 파이프라인을 만들어 보세요. 그리고 스페이스바를 누를 때마다 두 파이프라인 사이를 전환하도록 구현해 보세요. __힌트: ``VertexOutput``을 수정해야 합니다.__

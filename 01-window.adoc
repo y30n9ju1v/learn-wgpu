@@ -1,0 +1,412 @@
+ifndef::imagesdir[:imagesdir: images]
+ifndef::stem[:stem: latexmath]
+ifndef::xrefstyle[:xrefstyle: short]
+
+[[ch-01-window]]
+== 의존성과 윈도우 생성
+
+=== 지루하다는 건 알지만
+
+이 글을 읽는 독자 중에는 Rust로 윈도우를 띄우는 경험이 풍부하고 선호하는 윈도우 라이브러리가 따로 있는 분도 계실 것입니다. 하지만 이 가이드는 모든 독자를 대상으로 하므로, 윈도우 생성 과정을 반드시 짚고 넘어가야 합니다. 이미 익숙하다면 이 장을 건너뛰어도 무방합니다. 다만 한 가지 꼭 알아두어야 할 점은, 어떤 윈도우 라이브러리를 선택하든 https://github.com/rust-windowing/raw-window-handle[raw-window-handle] 크레이트를 지원해야 한다는 것입니다.
+
+=== 어떤 크레이트를 사용할까?
+
+초급 단계에서는 구성을 최대한 단순하게 유지하겠습니다. 진행하면서 필요한 크레이트를 하나씩 추가할 예정이며, 우선 필요한 ``Cargo.toml``의 핵심 내용은 다음과 같습니다.
+
+[source,toml]
+----
+[dependencies]
+anyhow = "1.0"
+winit = { version = "0.30", features = ["android-native-activity"] }
+env_logger = "0.10"
+log = "0.4"
+wgpu = "31.0"
+pollster = "0.3"
+----
+
+=== Rust의 새 리졸버 사용하기
+
+wgpu 0.10 버전부터는 Cargo의 https://doc.rust-lang.org/cargo/reference/resolver.html#feature-resolver-version-2[최신 피처 리졸버(feature resolver v2)]가 필요합니다. Rust 2021 에디션(Rust 1.56.0 이상에서 새로 생성한 프로젝트)에서는 이 리졸버가 기본값입니다. 하지만 여전히 2018 에디션을 사용 중이라면, 단일 크레이트 프로젝트의 경우 ``Cargo.toml``의 ``[package]`` 섹션에, 워크스페이스의 경우 루트 ``Cargo.toml``의 ``[workspace]`` 섹션에 ``resolver = "2"``를 명시적으로 추가해야 합니다.
+
+=== env_logger
+
+``env_logger::init();``를 호출해 로깅을 활성화하는 것은 매우 중요합니다. wgpu는 오류가 발생하면 일반적인 메시지로 패닉을 일으키면서, 실제 오류 내용은 ``log`` 크레이트를 통해 출력합니다. 따라서 ``env_logger::init()``를 포함하지 않으면 wgpu가 아무런 단서 없이 조용히 실패하여 원인을 찾기 매우 어려워집니다. 아래 코드에서는 이미 로거 초기화를 포함해 두었습니다.
+
+=== 새 프로젝트 생성하기
+
+``cargo new project_name`` 명령을 실행하여 새 프로젝트를 만듭니다. 여기서 ``project_name``은 원하는 프로젝트 이름으로 바꾸면 됩니다. 아래 예제에서는 ``tutorial1_window``를 사용했습니다.
+
+=== 코드 작성하기
+
+애플리케이션의 모든 상태를 보관할 곳이 필요하므로 먼저 ``State`` 구조체를 만들어 보겠습니다.
+
+[source,rust]
+----
+use std::sync::Arc;
+
+use winit::{
+    application::ApplicationHandler, event::*, event_loop::{ActiveEventLoop, EventLoop}, keyboard::{KeyCode, PhysicalKey}, window::Window
+};
+
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use winit::platform::web::EventLoopExtWebSys;
+
+// 게임(애플리케이션)의 상태를 저장하는 구조체
+pub struct State {
+    window: Arc<Window>,
+}
+
+impl State {
+    // 지금은 async일 필요가 없지만,
+    // 다음 장부터 필요해집니다.
+    pub async fn new(window: Arc<Window>) -> anyhow::Result<Self> {
+        Ok(Self {
+            window,
+        })
+    }
+
+    pub fn resize(&mut self, _width: u32, _height: u32) {
+        // 다음 장에서 구현할 예정입니다.
+    }
+
+    pub fn render(&mut self) {
+        self.window.request_redraw();
+
+        // 다음 장에서 더 많은 기능을 추가할 예정입니다.
+    }
+}
+
+// ...
+----
+
+아직은 내용이 많지 않지만, wgpu를 사용하기 시작하면 이 구조체가 금방 채워질 것입니다. 현재 대부분의 메서드는 자리 표시자(placeholder) 역할을 합니다. 다만 ``render()``에서는 가능한 한 빨리 다음 프레임을 다시 그리도록 윈도우에 요청하고 있습니다. ``winit``은 윈도우 크기가 변경되거나 명시적으로 다시 그리기를 요청하지 않는 한 한 프레임만 그리기 때문입니다.
+
+이제 ``State`` 구조체가 준비되었으니, ``winit``에게 이 상태를 어떻게 사용할지 알려주어야 합니다. 이를 위해 ``App`` 구조체를 만듭니다.
+
+[source,rust]
+----
+pub struct App {
+    #[cfg(target_arch = "wasm32")]
+    proxy: Option<winit::event_loop::EventLoopProxy<State>>,
+    state: Option<State>,
+}
+
+impl App {
+    pub fn new(#[cfg(target_arch = "wasm32")] event_loop: &EventLoop<State>) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let proxy = Some(event_loop.create_proxy());
+        Self {
+            state: None,
+            #[cfg(target_arch = "wasm32")]
+            proxy,
+        }
+    }
+}
+----
+
+``App`` 구조체에는 ``state``와 ``proxy`` 두 개의 필드가 있습니다.
+
+``state`` 변수는 ``State`` 구조체를 ``Option``으로 감싸 저장합니다. ``Option``이 필요한 이유는 ``State::new()``가 윈도우를 필요로 하는데, 애플리케이션이 ``Resumed`` 상태에 도달하기 전까지는 윈도우를 생성할 수 없기 때문입니다. 이에 대해서는 잠시 뒤에 더 자세히 살펴보겠습니다.
+
+``proxy`` 변수는 웹 환경에서만 필요합니다. wgpu 리소스를 생성하는 과정이 비동기(async)로 이루어지기 때문입니다. 이 부분도 곧 자세히 설명하겠습니다.
+
+이제 ``App`` 구조체에 ``ApplicationHandler`` 트레이트를 구현해야 합니다. 이 트레이트는 키 입력, 마우스 이동, 그리고 다양한 생명주기 이벤트를 처리할 수 있는 여러 메서드를 제공합니다. 먼저 ``resumed``와 ``user_event`` 메서드부터 살펴보겠습니다.
+
+[source,rust]
+----
+impl ApplicationHandler<State> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[allow(unused_mut)]
+        let mut window_attributes = Window::default_attributes();
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            use wasm_bindgen::JsCast;
+            use winit::platform::web::WindowAttributesExtWebSys;
+
+            const CANVAS_ID: &str = "canvas";
+
+            let window = wgpu::web_sys::window().unwrap_throw();
+            let document = window.document().unwrap_throw();
+            let canvas = document.get_element_by_id(CANVAS_ID).unwrap_throw();
+            let html_canvas_element = canvas.unchecked_into();
+            window_attributes = window_attributes.with_canvas(Some(html_canvas_element));
+        }
+
+        let window = Arc::new(event_loop.create_window(window_attributes).unwrap());
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // 웹 환경이 아니라면 pollster를 사용해
+            // 윈도우 및 상태 생성을 동기적으로 대기합니다.
+            self.state = Some(pollster::block_on(State::new(window)).unwrap());
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            // Future를 비동기적으로 실행하고
+            // proxy를 통해 결과를 이벤트 루프로 전달합니다.
+            if let Some(proxy) = self.proxy.take() {
+                wasm_bindgen_futures::spawn_local(async move {
+                    assert!(proxy
+                        .send_event(
+                            State::new(window)
+                                .await
+                                .expect("Unable to create canvas!!!")
+                        )
+                        .is_ok())
+                });
+            }
+        }
+    }
+
+    #[allow(unused_mut)]
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, mut event: State) {
+        // proxy.send_event()로 보낸 이벤트가 여기로 도착합니다.
+        #[cfg(target_arch = "wasm32")]
+        {
+            event.window.request_redraw();
+            event.resize(
+                event.window.inner_size().width,
+                event.window.inner_size().height,
+            );
+        }
+        self.state = Some(event);
+    }
+
+    // ...
+}
+----
+
+``resumed`` 메서드는 코드가 길어 보이지만 실제로 하는 일은 몇 가지뿐입니다.
+
+* 웹 전용 설정을 포함해 윈도우 속성을 정의합니다.
+* 해당 속성을 사용해 윈도우를 생성합니다.
+* ``State`` 구조체를 생성하는 Future를 만듭니다.
+* 네이티브 환경에서는 ``pollster``를 사용해 Future가 완료될 때까지 대기합니다.
+* 웹 환경에서는 Future를 비동기적으로 실행하고, 그 결과를 ``user_event`` 함수로 전달합니다.
+
+``user_event`` 함수는 ``State`` Future의 결과가 도착하는 지점입니다. ``resumed``는 비동기 함수가 아니므로 Future를 별도로 실행하고 결과를 다른 곳으로 전달해야 합니다.
+
+다음으로 ``window_event``를 살펴보겠습니다.
+
+[source,rust]
+----
+impl ApplicationHandler<State> for App {
+
+    // ...
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: winit::window::WindowId,
+        event: WindowEvent,
+    ) {
+        let state = match &mut self.state {
+            Some(canvas) => canvas,
+            None => return,
+        };
+
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(size) => state.resize(size.width, size.height),
+            WindowEvent::RedrawRequested => {
+                state.render();
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(code),
+                        state: key_state,
+                        ..
+                    },
+                ..
+            } => match (code, key_state.is_pressed()) {
+                (KeyCode::Escape, true) => event_loop.exit(),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+----
+
+이곳에서 키보드 입력이나 마우스 이동은 물론, 화면을 다시 그려야 하거나 윈도우 크기가 변경되는 등의 윈도우 이벤트를 처리합니다. 앞서 ``State``에 정의한 메서드들을 여기에서 호출할 수 있습니다.
+
+이제 실제로 코드를 실행할 차례입니다. 이를 위해 ``run()`` 함수를 작성합니다.
+
+[source,rust]
+----
+pub fn run() -> anyhow::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        env_logger::init();
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        console_log::init_with_level(log::Level::Info).unwrap_throw();
+    }
+
+    let event_loop = EventLoop::with_user_event().build()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut app = App::new();
+        event_loop.run_app(&mut app)?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let app = App::new(&event_loop);
+        event_loop.spawn_app(app);
+    }
+
+    Ok(())
+}
+----
+
+이 함수는 로거를 초기화하고 ``event_loop``와 ``app``을 생성한 뒤, 애플리케이션이 종료될 때까지 실행합니다.
+
+=== 웹 지원 추가하기
+
+애플리케이션을 웹 브라우저에서도 실행하려면 ``Cargo.toml``을 몇 가지 수정해야 합니다.
+
+[source,toml]
+----
+[lib]
+crate-type = ["cdylib", "rlib"]
+----
+
+이 설정은 Cargo에게 네이티브 Rust 정적 라이브러리(``rlib``)와 C/C++ 호환 동적 라이브러리(``cdylib``)를 모두 빌드할 수 있도록 지시합니다. 데스크톱 환경에서 wgpu를 실행하려면 ``rlib``가 필요하고, 브라우저가 실행할 WebAssembly를 생성하려면 ``cdylib``가 필요합니다.
+
+.WebAssembly
+[NOTE]
+====
+WebAssembly(WASM)는 대부분의 최신 브라우저가 지원하는 바이너리 형식으로, Rust 같은 저수준 언어로 작성한 코드를 웹 페이지에서 실행할 수 있게 해 줍니다. 덕분에 애플리케이션의 핵심 로직 대부분을 Rust로 작성하고, 몇 줄의 JavaScript 코드만으로 웹 브라우저에서 실행할 수 있습니다.
+====
+
+이제 WASM 환경 실행에 필요한 의존성을 추가하겠습니다.
+
+[source,toml]
+----
+# 프로젝트 루트 디렉터리의 Cargo.toml에 추가합니다.
+
+# WASM에서는 wasm-opt가 처리하므로 필수는 아닙니다.
+# WASM 빌드에 방해가 될 수도 있으므로 원한다면 생략해도 됩니다.
+# 네이티브 바이너리를 빌드할 때는 실행 파일 크기를 줄이고
+# 역공학을 어렵게 만드는 데 도움이 됩니다.
+[profile.release]
+strip = true
+
+[dependencies]
+# 기존의 일반 의존성들...
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+console_error_panic_hook = "0.1.6"
+console_log = "1.0"
+wgpu = { version = "31.0", features = ["webgl"]}
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4.30"
+web-sys = { version = "0.3", features = [
+    "Document",
+    "Window",
+    "Element",
+]}
+----
+
+``[target.'cfg(target_arch = "wasm32")'.dependencies]`` 줄은 Cargo에게 ``wasm32`` 아키텍처를 타깃으로 빌드할 때만 이 의존성들을 포함하도록 지시합니다. 각 의존성은 JavaScript와의 연동을 훨씬 쉽게 만들어 줍니다.
+
+* https://docs.rs/console_error_panic_hook[console_error_panic_hook]: ``panic!`` 매크로가 오류 내용을 JavaScript 콘솔로 출력하도록 설정합니다. 이 크레이트가 없으면 패닉이 발생해도 원인을 파악하기 어렵습니다.
+* https://docs.rs/console_log[console_log]: https://docs.rs/log[log] API를 구현하여 모든 로그를 JavaScript 콘솔로 보냅니다. 특정 로그 레벨 이상만 출력하도록 설정할 수 있어 디버깅에 매우 유용합니다.
+* 현재 대부분의 브라우저에서 실행하려면 wgpu의 ``webgl`` 피처를 활성화해야 합니다. WebGPU API를 직접 사용하는 지원도 개발 중이지만, Firefox Nightly나 Chrome Canary 같은 실험적 버전의 브라우저에서만 가능합니다. 이런 브라우저에서 직접 테스트해 보는 것도 좋지만(wgpu 개발자들도 반길 것입니다), 단순함을 위해 WebGPU API가 더 안정화될 때까지는 ``webgl`` 피처를 사용하겠습니다. 웹 빌드와 관련한 자세한 내용은 https://github.com/gfx-rs/wgpu/wiki/Running-on-the-Web-with-WebGPU-and-WebGL[wgpu 저장소의 웹 실행 가이드]를 참고하세요.
+* https://docs.rs/wasm-bindgen[wasm-bindgen]: 이 목록에서 가장 중요한 의존성입니다. 브라우저가 우리 크레이트를 어떻게 사용할지 알려주는 보일러플레이트 코드를 생성하며, Rust 메서드를 JavaScript에 노출하거나 그 반대로 호출할 수 있게 해 줍니다. 여기서는 ``wasm-bindgen``의 세부 사항을 다루지 않으므로, 입문이나 복습이 필요하다면 https://wasm-bindgen.github.io/wasm-bindgen/[wasm-bindgen 가이드]를 확인하세요.
+* https://docs.rs/web-sys[web-sys]: 일반 JavaScript 애플리케이션에서 사용하는 ``get_element_by_id``, ``append_child`` 같은 메서드와 구조체를 제공하는 크레이트입니다. 위에 나열한 피처들은 현재 필요한 최소한의 항목입니다.
+
+=== 웹용 실행 코드 추가하기
+
+이제 웹에서 코드를 실행하기 위한 진입점 함수를 작성합니다.
+
+[source,rust]
+----
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen(start)]
+pub fn run_web() -> Result<(), wasm_bindgen::JsValue> {
+    console_error_panic_hook::set_once();
+    run().unwrap_throw();
+
+    Ok(())
+}
+----
+
+이 함수는 패닉 발생 시 브라우저 콘솔에 오류를 출력하도록 ``console_error_panic_hook``을 설정한 뒤, 앞서 작성한 ``run()`` 함수를 호출합니다.
+
+=== wasm-pack
+
+``wasm-bindgen``만으로도 wgpu 애플리케이션을 빌드할 수 있지만, 몇 가지 불편한 점이 있습니다. 대표적으로 시스템에 설치한 ``wasm-bindgen`` CLI 버전과 ``Cargo.toml``에 명시한 의존성 버전이 **정확히** 일치해야 합니다. 그렇지 않으면 빌드가 실패합니다.
+
+이러한 번거로움을 피하고 독자 여러분의 작업을 편하게 하기 위해 https://drager.github.io/wasm-pack/[wasm-pack]을 함께 사용하겠습니다. ``wasm-pack``은 올바른 버전의 ``wasm-bindgen``을 자동으로 설치해 주며, 브라우저, Node.js, webpack 같은 번들러 등 다양한 웹 타깃 빌드를 지원합니다.
+
+``wasm-pack``을 사용하려면 먼저 https://wasm-bindgen.github.io/wasm-pack/installer/[설치 페이지]에서 도구를 설치해야 합니다.
+
+설치가 끝나면 크레이트를 빌드할 수 있습니다. 프로젝트에 크레이트가 하나뿐이라면 단순히 ``wasm-pack build``를 실행하면 됩니다. 워크스페이스를 사용 중이라면 빌드할 크레이트 경로를 지정해야 합니다. 예를 들어 크레이트가 ``game`` 디렉터리에 있다면 다음과 같이 실행합니다.
+
+[source,bash]
+----
+wasm-pack build game
+----
+
+빌드가 완료되면 크레이트와 같은 디렉터리에 ``pkg`` 디렉터리가 생성됩니다. 여기에는 WASM 코드를 실행하는 데 필요한 모든 JavaScript 파일이 들어 있습니다. 이제 JavaScript에서 다음과 같이 WASM 모듈을 불러올 수 있습니다.
+
+[source,js]
+----
+const init = await import('./pkg/game.js');
+init().then(() => console.log("WASM Loaded"));
+----
+
+원본 웹 사이트는 https://vuepress.vuejs.org/[VuePress]로 구축되어 있어 Vue 컴포넌트 안에서 WASM을 로드합니다. WASM을 불러오는 방식은 여러분의 프로젝트 구성에 따라 달라집니다. 원본 사이트의 구현 방식이 궁금하다면 https://github.com/sotrh/learn-wgpu/blob/master/docs/.vuepress/components/WasmExample.vue[WasmExample.vue]를 참고하세요.
+
+[NOTE]
+====
+별도의 번들러 없이 일반 HTML 웹 사이트에서 WASM 모듈을 사용하려면 ``wasm-pack``에 웹 타깃을 지정해 빌드해야 합니다.
+
+[source,bash]
+----
+wasm-pack build --target web
+----
+
+그런 다음 ES6 모듈로 WASM 코드를 실행합니다.
+
+[source,html]
+----
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Learn WGPU</title>
+    <style>
+      * {
+        padding: 0;
+        margin: 0;
+      }
+      canvas {
+        background-color: black;
+        width: 100%;
+        height: 100%;
+      }
+    </style>
+  </head>
+
+  <body id="wasm-example">
+    <canvas id="canvas"></canvas>
+    <script type="module">
+      import init from "./pkg/tutorial1_window.js";
+      init().then(() => {
+        console.log("WASM Loaded");
+      });
+    </script>
+  </body>
+</html>
+----
+====

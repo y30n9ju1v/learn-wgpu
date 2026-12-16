@@ -1,0 +1,530 @@
+ifndef::imagesdir[:imagesdir: images]
+ifndef::stem[:stem: latexmath]
+ifndef::xrefstyle[:xrefstyle: short]
+
+[[ch-02-surface]]
+== 서피스(The Surface)
+
+=== 먼저 기본 정리: State
+
+앞 장에서 만들어 둔 ``State`` 구조체에 이제 본격적으로 필요한 필드들을 채워 넣겠습니다.
+
+[source,rust]
+----
+// lib.rs
+
+pub struct State {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    is_surface_configured: bool,
+    window: Arc<Window>,
+}
+----
+
+우선 ``State``의 필드들은 간단히 넘어가겠습니다. 각 메서드의 구현 코드를 살펴보면서 자연스럽게 이해하게 될 것입니다.
+
+=== State::new()
+
+``State::new()``의 코드는 비교적 직관적이지만, 부분별로 나누어 자세히 살펴보겠습니다.
+
+[source,rust]
+----
+impl State {
+    // ...
+    async fn new(window: Arc<Window>) -> anyhow::Result<State> {
+        let size = window.inner_size();
+
+        // instance는 GPU에 대한 핸들입니다.
+        // Backends::PRIMARY => Vulkan + Metal + DX12 + Browser WebGPU
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            #[cfg(not(target_arch = "wasm32"))]
+            backends: wgpu::Backends::PRIMARY,
+            #[cfg(target_arch = "wasm32")]
+            backends: wgpu::Backends::GL,
+            flags: Default::default(),
+            memory_budget_thresholds: Default::default(),
+            backend_options: Default::default(),
+            display: None,
+        });
+
+        let surface = instance.create_surface(window.clone()).unwrap();
+
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::default(),
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: true,
+            })
+            .await?;
+
+        // ...
+    }
+
+    // ...
+}
+----
+
+[NOTE]
+====
+``InstanceDescriptor``의 ``display`` 필드를 통해 디스플레이 핸들을 지정하는 경우, ``create_surface()``에 전달하는 디스플레이와 일치해야 합니다. ``InstanceDescriptor`` 구조체에 ``display``를 직접 지정하거나 다음과 같이 편의 메서드를 사용할 수 있습니다.
+
+[source,rust]
+----
+let instance = Instance::new(InstanceDescriptor::new_with_display_handle(Box::new(event_loop.owned_display_handle())));
+----
+====
+
+==== 인스턴스와 어댑터(Instance and Adapter)
+
+``instance``는 wgpu를 사용할 때 가장 먼저 생성하는 객체입니다. 주된 역할은 어댑터(``Adapter``)와 서피스(``Surface``)를 생성하는 것입니다.
+
+``adapter``는 실제 그래픽 카드를 가리키는 핸들입니다. 어댑터를 통해 그래픽 카드의 이름이나 사용 중인 백엔드 등의 정보를 얻을 수 있으며, 이어서 디바이스(``Device``)와 큐(``Queue``)를 생성하는 데 사용합니다. ``RequestAdapterOptions``의 각 필드를 살펴보겠습니다.
+
+* ``power_preference``는 ``None``, ``LowPower``, ``HighPerformance`` 세 가지 변형을 가집니다. ``LowPower``는 내장 GPU처럼 배터리 수명을 우선하는 어댑터를 선택합니다. ``HighPerformance``는 외장 그래픽 카드처럼 전력을 더 소모하더라도 성능이 높은 GPU를 선택합니다. ``HighPerformance`` 조건에 맞는 어댑터가 없으면 wgpu는 ``LowPower`` 쪽을 선호합니다. 기본값은 ``None``이며, 어댑터를 선택할 때 전력 소모를 고려하지 않습니다.
+* ``compatible_surface`` 필드는 지정한 서피스에 화면을 출력(present)할 수 있는 어댑터를 찾도록 wgpu에 지시합니다.
+* ``force_fallback_adapter``는 모든 하드웨어에서 동작하는 어댑터를 강제로 선택하도록 합니다. 이 경우 보통 GPU 하드웨어 대신 소프트웨어 기반 렌더링 백엔드를 사용하게 됩니다.
+
+[NOTE]
+====
+``request_adapter``에 전달한 위 옵션이 모든 기기에서 동작한다고 보장할 수는 없지만, 대부분의 환경에서는 잘 동작합니다. 필요한 조건을 만족하는 어댑터를 찾지 못하면 ``request_adapter``는 오류(또는 ``None``)를 반환합니다. 특정 백엔드의 모든 어댑터를 직접 조회하고 싶다면 ``enumerate_adapters``를 사용할 수 있습니다. 이를 통해 반복자를 얻어 조건에 맞는 어댑터를 직접 고를 수 있습니다.
+
+[source,rust]
+----
+let adapter = instance
+    .enumerate_adapters(wgpu::Backends::all())
+    .await
+    .into_iter()
+    .filter(|adapter| {
+        // 이 어댑터가 현재 서피스를 지원하는지 확인합니다.
+        adapter.is_surface_supported(&surface)
+    })
+    .next()
+    .unwrap()
+----
+
+주의할 점은 ``enumerate_adapters``가 WASM에서는 지원되지 않으므로 웹 환경에서는 ``request_adapter``를 사용해야 한다는 것입니다.
+
+또한 각 ``Adapter``는 특정 백엔드에 종속됩니다. 예를 들어 Windows에서 그래픽 카드가 두 개 장착되어 있다면 Vulkan용 2개와 DirectX용 2개, 최소 네 개의 어댑터를 사용할 수 있습니다.
+
+어댑터 검색 조건을 더 세밀하게 조정할 수 있는 필드는 https://docs.rs/wgpu/latest/wgpu/struct.Adapter.html[Adapter 공식 문서]를 참고하세요.
+====
+
+==== 서피스(Surface)란 무엇인가?
+
+``surface``는 윈도우에서 우리가 그림을 그릴 영역입니다. 화면에 직접 렌더링하려면 서피스가 반드시 필요합니다. 서피스를 생성하려면 ``window``가 https://crates.io/crates/raw-window-handle[raw-window-handle] 크레이트의 ``HasRawWindowHandle`` 트레이트를 구현해야 하는데, 다행히 ``winit``의 ``Window``가 이를 지원합니다. 또한 어댑터를 요청할 때도 서피스가 필요합니다.
+
+==== 디바이스와 큐(Device and Queue)
+
+이제 ``adapter``를 사용해 디바이스(device)와 큐(queue)를 생성해 보겠습니다.
+
+[source,rust]
+----
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: None,
+                required_features: wgpu::Features::empty(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                // WebGL은 wgpu의 모든 기능을 지원하지 않으므로
+                // 웹용으로 빌드할 때는 일부 제한을 낮춰야 합니다.
+                required_limits: if cfg!(target_arch = "wasm32") {
+                    wgpu::Limits::downlevel_webgl2_defaults()
+                } else {
+                    wgpu::Limits::default()
+                },
+                memory_hints: Default::default(),
+                trace: wgpu::Trace::Off,
+                default_queue: wgpu::QueueDescriptor::default(),
+            })
+            .await?;
+----
+
+``DeviceDescriptor``의 ``required_features`` 필드를 사용하면 추가로 필요한 GPU 기능을 지정할 수 있습니다. 이 간단한 예제에서는 추가 기능을 사용하지 않기로 했습니다.
+
+[NOTE]
+====
+사용할 수 있는 기능은 장착된 그래픽 카드에 따라 제한됩니다. 특정 기능을 꼭 사용해야 한다면 지원하는 기기 범위를 제한하거나 대체 경로를 제공해야 할 수 있습니다.
+
+현재 기기가 지원하는 기능 목록은 ``adapter.features()`` 또는 ``device.features()``로 확인할 수 있습니다. 전체 기능 목록은 https://docs.rs/wgpu/latest/wgpu/struct.Features.html[Features 공식 문서]에서 확인하세요.
+====
+
+``experimental_features`` 필드는 아직 안정화되지 않은 실험적 기능을 사용할지 여부를 지정합니다. 지금은 비활성화 상태로 두겠습니다.
+
+``required_limits`` 필드는 생성할 수 있는 각종 리소스의 상한을 정의합니다. 대부분의 기기를 지원할 수 있도록 기본값을 사용합니다. 제한 항목 전체 목록은 https://docs.rs/wgpu/latest/wgpu/struct.Limits.html[Limits 공식 문서]에서 볼 수 있습니다.
+
+``memory_hints`` 필드는 어댑터가 지원하는 경우 선호하는 메모리 할당 전략을 전달합니다. 사용 가능한 옵션은 https://wgpu.rs/doc/wgpu/enum.MemoryHints.html[MemoryHints 문서]를 참고하세요.
+
+[source,rust]
+----
+        let surface_caps = surface.get_capabilities(&adapter);
+        // 이 튜토리얼의 셰이더 코드는 sRGB 서피스 텍스처를 가정합니다.
+        // 다른 포맷을 사용하면 모든 색상이 더 어둡게 출력됩니다.
+        // 비-sRGB 서피스를 지원하려면 프레임에 그릴 때 이를 별도로 보정해야 합니다.
+        let surface_format = surface_caps.formats.iter()
+            .find(|f| f.has_srgb_suffix())
+            .copied()
+            .unwrap_or(surface_caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: surface_format,
+            width: size.width,
+            height: size.height,
+            present_mode: surface_caps.present_modes[0],
+            alpha_mode: surface_caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+----
+
+여기에서는 서피스의 설정(``config``)을 정의합니다. 이 설정은 서피스가 내부의 ``SurfaceTexture``를 어떻게 생성할지 결정합니다. ``SurfaceTexture``에 대해서는 ``render`` 함수를 다룰 때 자세히 알아보겠습니다. 우선 설정의 각 필드를 살펴보겠습니다.
+
+* ``usage``: ``SurfaceTexture``가 어떤 용도로 쓰일지 설명합니다. ``RENDER_ATTACHMENT``는 이 텍스처가 화면에 그림을 그리는 출력 대상으로 사용됨을 의미합니다(다른 ``TextureUsages`` 값들은 이후에 다루겠습니다).
+* ``format``: ``SurfaceTexture``가 GPU 메모리에 어떤 형식으로 저장될지 정의합니다. ``SurfaceCapabilities``에서 지원하는 포맷을 조회해 선택할 수 있습니다.
+* ``width``와 ``height``: ``SurfaceTexture``의 픽셀 단위 너비와 높이입니다. 일반적으로 윈도우의 너비와 높이를 그대로 사용합니다.
+
+[NOTE]
+====
+``SurfaceTexture``의 ``width``와 ``height``가 0이 되지 않도록 주의하세요. 0으로 설정하면 애플리케이션이 비정상 종료(crash)될 수 있습니다.
+====
+
+* ``present_mode``: ``wgpu::PresentMode`` 열거형을 사용해 서피스를 디스플레이와 어떻게 동기화할지 결정합니다. 단순화를 위해 사용 가능한 첫 번째 옵션을 선택했습니다. 런타임 선택을 원하지 않는다면 ``PresentMode::Fifo``를 사용할 수 있으며, 이는 디스플레이 주사율에 맞춰 프레임 속도를 제한하는 VSync와 같습니다. ``Fifo`` 모드는 모든 플랫폼에서 지원이 보장됩니다. 다른 옵션들은 https://docs.rs/wgpu/latest/wgpu/enum.PresentMode.html[PresentMode 문서]에서 확인할 수 있습니다.
+
+[NOTE]
+====
+사용자가 원하는 ``PresentMode``를 직접 선택하게 하려면 https://docs.rs/wgpu/latest/wgpu/struct.SurfaceCapabilities.html#structfield.present_modes[SurfaceCapabilities::present_modes]를 통해 서피스가 지원하는 모든 ``PresentMode`` 목록을 얻을 수 있습니다.
+
+[source,rust]
+----
+let modes = &surface_caps.present_modes;
+----
+
+어느 환경에서나 ``PresentMode::Fifo``는 항상 지원되며, ``PresentMode::AutoVsync``와 ``PresentMode::AutoNoVsync``도 폴백을 지원하므로 모든 플랫폼에서 동작합니다.
+====
+
+* ``alpha_mode``: 투명 윈도우 합성 방식과 관련된 설정입니다. 우선은 ``surface_caps``가 반환한 목록의 첫 번째 ``AlphaMode``를 그대로 사용하겠습니다.
+* ``view_formats``: ``TextureView``를 생성할 때 사용할 수 있는 ``TextureFormat`` 목록입니다(이 장의 후반부에서 간단히 다루고, 텍스처 장에서 더 깊이 살펴보겠습니다). 예를 들어 서피스가 sRGB 색 공간일 때 선형(linear) 색 공간을 사용하는 텍스처 뷰를 만들 수 있게 해 줍니다.
+* ``color_space``: 윈도우 시스템이 색상을 어떤 방식으로 기대하는지 wgpu에 알려줍니다. 다소 고급 주제이므로 여기서는 다루지 않으며, 대부분의 경우 ``Auto``로 충분합니다.
+
+[NOTE]
+====
+현재 환경에서 이러한 옵션들이 어떤 값을 지원하는지 궁금하다면 다음 코드를 호출해 확인할 수 있습니다.
+
+[source,rust]
+----
+let caps = surface.get_capabilities(&adapter);
+----
+====
+
+이제 서피스 구성을 마쳤으므로 메서드 끝부분에서 새로 만든 필드들을 ``State``에 담아 반환합니다. ``is_surface_configured`` 필드는 잠시 뒤 사용할 예정입니다.
+
+[source,rust]
+----
+    async fn new(window: Arc<Window>) -> anyhow::Result<State> {
+        // ...
+
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            is_surface_configured: false,
+            window,
+        })
+    }
+----
+
+=== resize()
+
+애플리케이션에서 윈도우 크기 조절을 지원하려면, 창 크기가 바뀔 때마다 ``surface``를 다시 구성(reconfigure)해야 합니다. 앞에서 서피스 설정에 사용한 ``config``를 ``State``에 보관해 둔 이유가 바로 이 때문입니다. 덕분에 ``resize`` 메서드는 매우 간결합니다.
+
+[source,rust]
+----
+// impl State
+pub fn resize(&mut self, width: u32, height: u32) {
+    if width > 0 && height > 0 {
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+        self.is_surface_configured = true;
+    }
+}
+----
+
+바로 이곳에서 ``surface``를 구성합니다. 서피스를 사용하기 전에 반드시 구성이 완료되어 있어야 합니다. 여기에서 ``is_surface_configured`` 플래그를 ``true``로 설정하고, ``render()`` 함수에서 이 값을 확인합니다.
+
+WebGL에서 지원하는 최대 크기는 2048px이라는 점에 유의하세요. 더 큰 디스플레이를 사용 중이라면 다음과 같이 너비와 높이에 상한을 두어야 합니다.
+
+[source,rust]
+----
+if width > 0 && height > 0 {
+    let max = 2048;
+    self.config.width = width.min(max);
+    self.config.height = height.min(max);
+----
+
+=== handle_key()
+
+키보드 이벤트를 처리할 메서드입니다. 현재는 Escape 키를 누르면 애플리케이션을 종료하는 기능만 구현하며, 나중에 기능을 더 추가할 예정입니다.
+
+[source,rust]
+----
+// impl State
+fn handle_key(&self, event_loop: &ActiveEventLoop, code: KeyCode, is_pressed: bool) {
+    match (code, is_pressed) {
+        (KeyCode::Escape, true) => event_loop.exit(),
+        _ => {}
+    }
+}
+----
+
+이제 ``App``의 ``window_event()`` 함수에서 새로 만든 ``handle_key()``를 호출하도록 수정합니다.
+
+[source,rust]
+----
+impl ApplicationHandler<State> for App {
+    // ...
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: winit::window::WindowId,
+        event: WindowEvent,
+    ) {
+        let state = match &mut self.state {
+            Some(canvas) => canvas,
+            None => return,
+        };
+
+        match event {
+            // ...
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(code),
+                        state: key_state,
+                        ..
+                    },
+                ..
+            } => state.handle_key(event_loop, code, key_state.is_pressed()),
+            _ => {}
+        }
+    }
+}
+----
+
+=== update()
+
+아직 갱신할 상태가 없으므로 메서드를 비워 둡니다.
+
+[source,rust]
+----
+fn update(&mut self) {
+    // `todo!()`를 제거하고 비워 둡니다.
+}
+----
+
+나중에 화면의 물체들을 움직이는 코드를 이곳에 추가할 것입니다.
+
+=== render()
+
+이제 본격적인 렌더링이 이루어지는 곳입니다. 먼저 그림을 그릴 프레임을 하나 가져와야 합니다.
+
+[source,rust]
+----
+// impl State
+
+fn render(&mut self) -> anyhow::Result<()> {
+    self.window.request_redraw();
+
+    // 서피스가 구성되지 않았다면 렌더링할 수 없습니다.
+    if !self.is_surface_configured {
+        return Ok(());
+    }
+
+    let output = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(surface_texture) => surface_texture,
+            wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => {
+                surface_texture
+            }
+            wgpu::CurrentSurfaceTexture::Timeout
+            | wgpu::CurrentSurfaceTexture::Occluded
+            | wgpu::CurrentSurfaceTexture::Validation => {
+                // 이번 프레임은 건너뜁니다.
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                self.surface.configure(&self.device, &self.config);
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                // 여기서 디바이스와 관련 리소스를 모두 재생성할 수도 있지만,
+                // 지금은 오류를 반환하고 종료합니다.
+                anyhow::bail!("Lost device");
+            }
+        };
+----
+
+``get_current_texture`` 함수는 ``surface``가 렌더링할 새로운 ``SurfaceTexture``를 제공할 때까지 대기합니다. 반환된 텍스처를 나중에 사용하기 위해 ``output``에 저장합니다.
+
+[source,rust]
+----
+    let view = output.texture.create_view(&wgpu::TextureViewDescriptor::default());
+----
+
+이 줄은 기본 설정으로 ``TextureView``를 생성합니다. 렌더링 코드가 텍스처와 상호작용하는 방식을 제어하기 위해 텍스처 뷰가 필요합니다.
+
+또한 GPU로 보낼 실제 명령을 기록할 ``CommandEncoder``도 생성해야 합니다. 대부분의 현대 그래픽스 프레임워크는 명령을 곧바로 GPU에 보내지 않고 커맨드 버퍼(command buffer)에 담아 제출하도록 요구합니다. ``encoder``가 바로 GPU에 제출할 커맨드 버퍼를 만들어 주는 역할을 합니다.
+
+[source,rust]
+----
+    let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Render Encoder"),
+    });
+----
+
+드디어 화면을 지우는(clear) 단계에 도달했습니다. ``encoder``를 사용해 렌더 패스(``RenderPass``)를 생성해야 합니다. 실제 그리기 작업에 필요한 모든 메서드는 ``RenderPass``에 들어 있습니다. ``RenderPass`` 생성 코드는 중첩 구조가 다소 복잡하므로 전체 코드를 먼저 살펴본 뒤 각 부분을 설명하겠습니다.
+
+[source,rust]
+----
+    {
+        let _render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Render Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.1,
+                        g: 0.2,
+                        b: 0.3,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+    }
+
+    // submit은 IntoIter를 구현한 어떤 타입이든 받을 수 있습니다.
+    self.queue.submit(std::iter::once(encoder.finish()));
+    self.queue.present(output);
+
+    Ok(())
+}
+----
+
+가장 먼저 눈여겨볼 부분은 ``encoder.begin_render_pass(...)``를 감싸고 있는 별도의 블록(``{}``)입니다. ``begin_render_pass()``는 ``encoder``를 가변 참조(``&mut self``)로 빌립니다. 이 가변 대여가 해제되기 전까지는 ``encoder.finish()``를 호출할 수 없습니다. 블록을 두면 스코프를 벗어나는 시점에 블록 내부의 변수가 드롭(drop)되면서 ``encoder``의 가변 대여가 해제되어 ``finish()``를 호출할 수 있게 됩니다. 중괄호 블록이 마음에 들지 않는다면 ``drop(render_pass)``를 호출해도 동일한 효과를 얻을 수 있습니다.
+
+마지막 두 줄은 커맨드 버퍼 작성을 마무리하고 이를 GPU의 렌더 큐에 제출한 뒤 화면에 출력하라고 wgpu에 지시합니다.
+
+이제 이벤트 루프에서 ``render()`` 메서드를 호출하도록 수정합니다. 그 직전에 ``update()``도 함께 호출합니다.
+
+[source,rust]
+----
+// ApplicationHandler<State> for App 내부
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: winit::window::WindowId,
+        event: WindowEvent,
+    ) {
+        let state = match &mut self.state {
+            Some(canvas) => canvas,
+            None => return,
+        };
+
+        match event {
+            // ...
+            WindowEvent::RedrawRequested => {
+                state.update();
+                match state.render() {
+                    Ok(_) => {}
+                    Err(e) => {
+                        // 오류를 로그에 남기고 정상 종료합니다.
+                        log::error!("{e}");
+                        event_loop.exit();
+                    }
+                }
+            }
+            // ...
+        }
+    }
+----
+
+여기까지 작성하고 실행하면 <<fig-t02-cleared-window>>와 같은 화면을 볼 수 있습니다.
+
+[[fig-t02-cleared-window]]
+.파란색 배경으로 채워진 윈도우
+image::t02-cleared-window.png[파란색 배경으로 채워진 윈도우]
+
+=== RenderPassDescriptor는 어떻게 동작할까?
+
+코드만 보고도 대략적인 동작을 짐작할 수 있겠지만, 그냥 넘어가기에는 중요한 내용이므로 하나씩 짚어 보겠습니다. 코드를 다시 살펴봅시다.
+
+[source,rust]
+----
+&wgpu::RenderPassDescriptor {
+    label: Some("Render Pass"),
+    color_attachments: &[
+        // ...
+    ],
+    depth_stencil_attachment: None,
+}
+----
+
+``RenderPassDescriptor``의 핵심 필드는 ``label``, ``color_attachments``, ``depth_stencil_attachment``입니다. ``color_attachments``는 색상을 어디에 그릴지 지정합니다. 앞서 생성한 ``TextureView``를 전달함으로써 화면에 직접 렌더링되도록 설정합니다.
+
+[NOTE]
+====
+``color_attachments`` 필드는 "희소(sparse)" 배열입니다. 여러 렌더 타깃을 기대하는 파이프라인을 사용하면서도 필요한 타깃만 선택적으로 제공할 수 있도록 ``Option`` 슬라이스 형태를 취합니다.
+====
+
+``depth_stencil_attachment``는 이후 장에서 사용할 예정이므로 지금은 ``None``으로 둡니다.
+
+[source,rust]
+----
+Some(wgpu::RenderPassColorAttachment {
+    view: &view,
+    resolve_target: None,
+    ops: wgpu::Operations {
+        load: wgpu::LoadOp::Clear(wgpu::Color {
+            r: 0.1,
+            g: 0.2,
+            b: 0.3,
+            a: 1.0,
+        }),
+        store: wgpu::StoreOp::Store,
+    },
+})
+----
+
+``RenderPassColorAttachment``의 ``view`` 필드는 색상을 어느 텍스처에 저장할지 wgpu에 알려줍니다. 여기서는 ``surface.get_current_texture()``로 만든 ``view``를 지정했으므로, 이 어태치먼트에 그려지는 모든 색상은 화면에 표시됩니다.
+
+``resolve_target``은 멀티샘플링(multisampling)이 활성화되었을 때 최종 결과(resolved output)를 받을 텍스처입니다. 멀티샘플링을 사용하지 않으면 ``view``와 동일하므로 ``None``으로 둡니다.
+
+``ops`` 필드는 ``wgpu::Operations`` 객체를 받으며, ``view``가 가리키는 화면의 색상을 어떻게 처리할지 wgpu에 지시합니다. ``load`` 필드는 이전 프레임에 저장되어 있던 색상을 어떻게 다룰지 결정합니다. 여기서는 푸른빛이 도는 색으로 화면을 지우도록 설정했습니다. ``store`` 필드는 렌더링 결과를 ``TextureView`` 뒤의 ``Texture``(여기서는 ``SurfaceTexture``)에 저장할지 여부를 결정합니다. 렌더링 결과를 화면에 유지해야 하므로 ``StoreOp::Store``를 사용합니다.
+
+[NOTE]
+====
+화면 전체가 물체로 완전히 덮이는 장면이라면 화면을 지우지 않는 것도 드문 일은 아닙니다. 하지만 장면이 화면 전체를 덮지 않을 때 화면을 지우지 않으면 <<fig-t02-no-clear>>처럼 이전 프레임의 잔상이 남는 현상이 생길 수 있습니다.
+
+[[fig-t02-no-clear]]
+.화면을 지우지 않았을 때 발생하는 잔상
+image::t02-no-clear.png[화면을 지우지 않았을 때의 화면]
+====
+
+=== 검증 오류(Validation Errors)가 발생한다면?
+
+시스템에서 wgpu가 Vulkan 백엔드를 사용 중이고 구버전 Vulkan SDK가 설치되어 있다면 검증 오류가 발생할 수 있습니다. 구버전에서는 오탐(false positive)이 발생할 수 있으므로 최소 ``1.2.182`` 이상의 버전을 사용해야 합니다. 최신 버전에서도 오류가 계속된다면 wgpu의 버그일 수 있으니 https://github.com/gfx-rs/wgpu[wgpu 저장소]에 이슈를 등록해 주세요.
+
+=== 도전 과제
+
+마우스 이벤트를 처리하는 ``handle_mouse_moved()`` 메서드를 만들어 마우스 위치에 따라 화면을 지우는 색상(clear color)을 동적으로 변경해 보세요. __힌트: ``WindowEvent::CursorMoved``를 사용하면 됩니다.__
