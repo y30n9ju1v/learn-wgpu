@@ -1,5 +1,7 @@
 = wgpu로 배우는 현대 그래픽스: Learn wgpu
 Ben Hansen (sotrh)
+:translator: y30n9ju1v
+:translator-email: y30n9ju1v@gmail.com
 :doctype: book
 :encoding: utf-8
 :lang: ko
